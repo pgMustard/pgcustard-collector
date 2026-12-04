@@ -158,14 +158,14 @@
                                          (str "sslrootcert=" (url-encode (root-certificate-file sslrootcert)))]))
 
 (defn jdbc-url [{:keys [host port database] :as connection}
-                {:keys [socket-timeout-s statement-timeout-ms settings extra-params]
+                {:keys [socket-timeout-s statement-timeout-ms application-name settings extra-params]
                  :or   {socket-timeout-s default-socket-timeout-s}}]
   (let [settings (cond-> settings
                    statement-timeout-ms (assoc "statement_timeout" statement-timeout-ms))]
     (str "jdbc:postgresql://" (url-host host) ":" (port-number port) "/" database
          "?" (str/join "&" (cond-> (into [(str "connectTimeout=" connect-timeout-s)
                                           (str "socketTimeout=" socket-timeout-s)
-                                          "ApplicationName=pgcustard"
+                                          (str "ApplicationName=" (or application-name "pgcustard"))
                                           "tcpKeepAlive=true"]
                                          (concat (ssl-params connection) extra-params))
                              (seq settings)

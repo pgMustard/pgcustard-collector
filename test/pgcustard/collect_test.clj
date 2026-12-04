@@ -28,6 +28,10 @@
     (is (str/includes? (collect/xmin-holder-query true true) "a.query_id"))
     (is (not (str/includes? (collect/xmin-holder-query true false) "a.query_id")))))
 
+(deftest xmin-holder-query-skips-processes-without-a-database
+  (testing "launchers' xact_start is their process start, so they'd read as held for the instance's uptime"
+    (is (not (str/includes? (collect/xmin-holder-query true true) "datname is null")))))
+
 (deftest optional-database-query-reads-only-what-exists
   (testing "pg_stat_statements is left out when it isn't available"
     (is (not (str/includes? (collect/optional-database-query 180000 {:pgss? false}) "pg_stat_statements"))))
@@ -128,6 +132,50 @@
         (finally
           (jdbc/execute! db-spec [(str "drop schema if exists " schema " cascade")]))))))
 
+(deftest a-running-concurrent-reindex-s-copies-are-building-not-invalid
+  (if-not test-postgres-url
+    (is (nil? (System/getenv "CI")) "CI needs PGCUSTARD_TEST_POSTGRES_URL")
+    (let [db-spec (postgres/data-source (connection-from-url test-postgres-url))
+          schema  (str "reindex_test_" (System/nanoTime))]
+      (try
+        (doseq [sql [(str "create schema " schema)
+                     (str "create table " schema ".reindexed (id int, note text)")
+                     (str "create index reindexed_id_idx on " schema ".reindexed (id)")
+                     (str "create table " schema ".leftover (id int)")
+                     (str "insert into " schema ".leftover values (1), (1)")]]
+          (jdbc/execute! db-spec [sql]))
+        (is (thrown? java.sql.SQLException
+                     (jdbc/execute! db-spec [(str "create unique index concurrently leftover_id_idx_ccnew on " schema ".leftover (id)")]
+                                    {:transaction? false})))
+        (with-open [writer (jdbc/get-connection db-spec)
+                    reader (jdbc/get-connection db-spec)]
+          (.setAutoCommit writer false)
+          (jdbc/execute! {:connection writer} [(str "insert into " schema ".reindexed values (1)")] {:transaction? false})
+          (let [reindex (future (jdbc/execute! db-spec [(str "reindex table concurrently " schema ".reindexed")]
+                                               {:transaction? false}))]
+            (try
+              (let [read-db    {:connection reader}
+                    waiting-by (+ (System/nanoTime) 10000000000)
+                    _          (loop []
+                                 (when-not (or (seq (jdbc/query read-db ["select from pg_stat_progress_create_index
+                                                                           where command = 'REINDEX CONCURRENTLY'
+                                                                             and phase = 'waiting for writers before build'"]))
+                                               (> (System/nanoTime) waiting-by))
+                                   (recur)))
+                    indexes    (into {}
+                                     (comp (filter #(= schema (:schema_name %)))
+                                           (map (juxt :index_name identity)))
+                                     (collect/indexes read-db false []))]
+                (testing "the copy the reindex is about to build reads as building"
+                  (is (= [false true] ((juxt :is_valid :is_building) (indexes "reindexed_id_idx_ccnew")))))
+                (testing "with no reindex running on its table, a copy left behind is still invalid"
+                  (is (= [false false] ((juxt :is_valid :is_building) (indexes "leftover_id_idx_ccnew"))))))
+              (finally
+                (.commit writer)
+                @reindex))))
+        (finally
+          (jdbc/execute! db-spec [(str "drop schema if exists " schema " cascade")]))))))
+
 (def ^:private timescaledb-catalog
   ["create schema _timescaledb_catalog"
    "create table _timescaledb_catalog.hypertable (id int, schema_name name, table_name name, compression_state int)"
@@ -184,6 +232,56 @@
 (defn- statements! [connection statements]
   (with-open [statement (.createStatement ^java.sql.Connection connection)]
     (doseq [^String sql statements] (.execute statement sql))))
+
+(deftest the-next-xid-counts-a-transaction-still-using-them
+  (if-not test-postgres-url
+    (is (nil? (System/getenv "CI")) "CI needs PGCUSTARD_TEST_POSTGRES_URL")
+    (let [db-spec (postgres/data-source (connection-from-url test-postgres-url))]
+      (with-open [burner (jdbc/get-connection db-spec)
+                  reader (jdbc/get-connection db-spec)]
+        (.setAutoCommit burner false)
+        (try
+          (let [burning {:connection burner}
+                _       (jdbc/execute! burning ["create temporary table burn (i int)"] {:transaction? false})
+                top     (:txid_current (first (jdbc/query burning ["select txid_current()"])))]
+            (jdbc/execute! burning ["do $$ begin for i in 1..1000 loop begin insert into burn values (i); exception when others then null; end; end loop; end $$"]
+                           {:transaction? false})
+            (testing "subtransactions use XIDs before anything commits, and the snapshot's xmax doesn't see them"
+              (is (> (get-in (collect/database {:connection reader}) [:snapshot :next_xid])
+                     (+ top 1000)))))
+          (finally (.rollback burner)))))))
+
+(deftest a-transaction-in-another-database-holds-back-freezing-here
+  (if-not test-postgres-url
+    (is (nil? (System/getenv "CI")) "CI needs PGCUSTARD_TEST_POSTGRES_URL")
+    (let [connection (connection-from-url test-postgres-url)
+          db-spec    (postgres/data-source connection)
+          other      (str "freeze_hold_test_" (System/nanoTime))]
+      (jdbc/execute! db-spec [(str "create database " other)] {:transaction? false})
+      (try
+        (with-open [holder (jdbc/get-connection (postgres/data-source (assoc connection :database other)))
+                    reader (jdbc/get-connection db-spec)]
+          (.setAutoCommit holder false)
+          (try
+            (let [holding                {:connection holder}
+                  pid                    (str (:pg_backend_pid (first (jdbc/query holding ["select pg_backend_pid()"]))))
+                  _                      (jdbc/query holding ["select txid_current()"])
+                  ;; Another session's transaction, like the suite's background create database, can briefly be older.
+                  other-holders-ended-by (+ (System/nanoTime) 10000000000)
+                  held                   (loop []
+                                           (let [held (:optional (collect/database {:connection reader}))]
+                                             (if (or (= pid (:cluster_horizon_holder held))
+                                                     (> (System/nanoTime) other-holders-ended-by))
+                                               held
+                                               (recur))))]
+              (testing "the cluster-wide reading names it and its database"
+                (is (= ["backend" pid other]
+                       ((juxt :cluster_horizon_kind :cluster_horizon_holder :cluster_horizon_database) held))))
+              (testing "this database's horizon doesn't include it"
+                (is (not= pid (:holder held)))))
+            (finally (.rollback holder))))
+        (finally
+          (jdbc/execute! db-spec [(str "drop database " other " with (force)")] {:transaction? false}))))))
 
 (deftest a-hypertable-is-collected-as-the-sum-of-its-chunks
   (if-not test-postgres-url

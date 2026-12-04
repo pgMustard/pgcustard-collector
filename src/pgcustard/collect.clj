@@ -36,7 +36,7 @@
           current_setting('autovacuum_max_workers')::int      as autovacuum_max_workers,
           current_setting('autovacuum_freeze_max_age')::int   as autovacuum_freeze_max_age")
 
-(defn xmin-holder-query [slot-inactive-since? query-id?]
+(defn- holders-query [{:keys [cluster? slot-inactive-since? query-id?]}]
   (str
    "with own_xid as (
       select pid, max(age(transactionid)) as xid_age
@@ -60,14 +60,18 @@
    (if query-id?
      "nullif(a.query_id, 0)"
      "null::bigint")
-   " as query_id
+   " as query_id,
+             a.datname::text                                                  as database
         from pg_stat_activity a
         left join own_xid o on o.pid = a.pid
        where a.pid <> pg_backend_pid()
          and (a.backend_xmin is not null or o.xid_age is not null)
          and coalesce(a.backend_type, '') <> 'autovacuum worker'
-         and (a.datname = current_database()
-              or a.datname is null
+         and ("
+   (if cluster?
+     "a.datname is not null"
+     "a.datname = current_database()")
+   "
               or a.backend_type = 'walsender')
 
       union all
@@ -76,7 +80,11 @@
                   else 'replication slot'
              end,
              s.slot_name::text,
-             age(s.xmin),
+             "
+   (if cluster?
+     "greatest(age(s.xmin), age(s.catalog_xmin))"
+     "age(s.xmin)")
+   ",
              "
    (if slot-inactive-since?
      "extract(epoch from now() - s.inactive_since)::int"
@@ -84,9 +92,14 @@
    ",
              case when s.active then 'active' else 'inactive' end,
              coalesce(s.plugin::text, s.slot_type),
-             null::bigint
+             null::bigint,
+             s.database::text
         from pg_replication_slots s
-       where s.xmin is not null
+       where "
+   (if cluster?
+     "s.xmin is not null or s.catalog_xmin is not null"
+     "s.xmin is not null")
+   "
 
       union all
 
@@ -96,15 +109,27 @@
              extract(epoch from now() - p.prepared)::int,
              'prepared',
              p.owner::text,
-             null::bigint
-        from pg_prepared_xacts p
-       where p.database = current_database()
+             null::bigint,
+             p.database::text
+        from pg_prepared_xacts p"
+   (when-not cluster?
+     "
+       where p.database = current_database()")
+   "
     )
-    select kind, holder, xid_age, held_secs, state, who, query_id
+    select kind, holder, xid_age, held_secs, state, who, query_id"
+   (when cluster? ", database")
+   "
       from holders
      where xid_age > 0
      order by xid_age desc
      limit 1"))
+
+(defn xmin-holder-query [slot-inactive-since? query-id?]
+  (holders-query {:slot-inactive-since? slot-inactive-since? :query-id? query-id?}))
+
+(defn cluster-holder-query [slot-inactive-since?]
+  (holders-query {:cluster? true :slot-inactive-since? slot-inactive-since?}))
 
 (def checkpoint-query-pre17
   "select checkpoints_timed, checkpoints_req, stats_reset,
@@ -268,6 +293,9 @@
       group by h.oid, h.schema_name, h.table_name
    )"))
 
+(defn- index-main-bytes-sql [table-oid]
+  (str "(select coalesce(sum(pg_relation_size(i.indexrelid)), 0) from pg_index i where i.indrelid = " table-oid ")"))
+
 (defn table-size-query [hypertables?]
   (str
    "with recursive " exclusive-locks-cte ",
@@ -321,7 +349,6 @@
    leaves as materialized (
      select c.oid,
             c.relkind,
-            c.relpersistence,
             c.reltoastrelid,
             c.reltuples,
             tc.reltuples                                             as toast_reltuples,
@@ -339,13 +366,9 @@
             toast_reltuples,
             case when relkind <> 'f' then pg_stat_get_live_tuples(oid) end      as live_tuples,
             pg_stat_get_live_tuples(reltoastrelid)                              as toast_live_tuples,
-            case when not locked then pg_indexes_size(oid) end                  as index_bytes,
-            case when not locked then pg_total_relation_size(reltoastrelid) end as toast_bytes,
+            case when not locked then " (index-main-bytes-sql "leaves.oid") " end           as index_bytes,
+            case when not locked then " (index-main-bytes-sql "leaves.reltoastrelid") " end as toast_index_bytes,
             case when not locked then pg_relation_size(oid) end                 as main_bytes,
-            case when not locked
-                 then pg_relation_size(oid, 'fsm') + pg_relation_size(oid, 'vm')
-                      + case when relpersistence = 'u' then pg_relation_size(oid, 'init') else 0 end
-            end                                                                 as other_fork_bytes,
             case when not locked then pg_relation_size(reltoastrelid) end       as toast_main_bytes
        from leaves
    ),
@@ -353,9 +376,8 @@
      select m.root,
             bool_or(z.locked)                                                              as locked,
             case when not bool_or(z.locked) then sum(z.index_bytes) end                    as index_bytes,
-            case when not bool_or(z.locked) then sum(z.toast_bytes) end                    as toast_bytes,
-            case when not bool_or(z.locked) then sum(z.main_bytes + z.other_fork_bytes) end as heap_bytes,
-            case when not bool_or(z.locked) then sum(z.main_bytes) end                     as heap_main_bytes,
+            case when not bool_or(z.locked) then sum(z.toast_main_bytes + z.toast_index_bytes) end as toast_bytes,
+            case when not bool_or(z.locked) then sum(z.main_bytes) end                     as heap_bytes,
             case when not bool_or(z.locked) then sum(coalesce(z.toast_main_bytes, 0)) end  as toast_main_bytes,
             sum(z.live_tuples)                                                             as live_tuples,
             sum(z.toast_live_tuples)                                                       as toast_live_tuples,
@@ -391,7 +413,7 @@
           totals.index_bytes,
           totals.toast_bytes,
           totals.heap_bytes,
-          totals.heap_main_bytes,
+          totals.heap_bytes              as heap_main_bytes,
           totals.toast_main_bytes,
           totals.toast_live_tuples,
           " (if hypertables?
@@ -544,7 +566,13 @@
            s.idx_tup_read,
            s.idx_tup_fetch,
            ix.indisvalid                  as is_valid,
-           (p.index_relid is not null)    as is_building,
+           (p.index_relid is not null
+            or (not ix.indisvalid
+                and s.indexrelname ~ '_cc(new|old)[0-9]*$'
+                and exists (select from pg_stat_progress_create_index r
+                              join pg_class t on t.oid = s.relid
+                             where r.command = 'REINDEX CONCURRENTLY'
+                               and r.relid in (t.oid, t.reltoastrelid)))) as is_building,
            (ix.indisunique or ix.indisexclusion or ix.indisreplident) as serves_constraint,
            current_setting('block_size')::int as block_bytes,
            " max-align-sql "              as max_align,
@@ -663,10 +691,18 @@
 (defn- recorded-queryids [read-db toplevel? queryids]
   (map :queryid (jdbc/query read-db [(tagged "xmin-holder-queryids" (recorded-queryids-query toplevel? queryids))])))
 
+(def ^:private next-xid-sql
+  "(select s.xmax + ((d.next32 - s.xmax % 4294967296 + 4294967296) % 4294967296)
+      from (select txid_snapshot_xmax(txid_current_snapshot()) as xmax) s,
+           (select (datfrozenxid::text::bigint + age(datfrozenxid)) % 4294967296 as next32
+              from pg_database
+             where datname = current_database()) d)")
+
 (def database-snapshot-query
   (str "select current_setting('server_version_num')::integer::numeric as pg_version,
           current_database()                                           as database_name,
           pg_database_size(current_database())::bigint                as database_size,
+          " next-xid-sql "                                             as next_xid,
           " pgss-features-sql ",
           to_regclass('pg_stat_statements_info') is not null           as pgss_info_available,
           " hypertables-available-sql "                                as hypertables_available,
@@ -683,10 +719,14 @@
 
 (defn optional-database-query [version {:keys [pgss? pgss-info? toplevel?]}]
   (str "select checkpoints.*, xmin.*"
+       ", cluster_hold.kind as cluster_horizon_kind, cluster_hold.holder as cluster_horizon_holder"
+       ", cluster_hold.xid_age as cluster_horizon_xid_age, cluster_hold.held_secs as cluster_horizon_held_secs"
+       ", cluster_hold.state as cluster_horizon_state, cluster_hold.database as cluster_horizon_database"
        (when pgss? ", totals.*")
        (when pgss-info? ", info.stats_reset as query_stats_reset")
        "\n   from (" (checkpoint-query version) ") checkpoints"
        "\n   left join (" (xmin-holder-query (>= version 170000) (>= version 140000)) ") xmin on true"
+       "\n   left join (" (cluster-holder-query (>= version 170000)) ") cluster_hold on true"
        (when pgss? (str "\n   cross join (" (stmt-totals-query toplevel?) ") totals"))
        (when pgss-info? "\n   cross join pg_stat_statements_info info")))
 
