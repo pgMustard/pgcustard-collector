@@ -14,7 +14,7 @@
 
 (def ^:private allowed-ssl-modes (set ssl-modes))
 
-(def ^:private verifying-ssl-modes #{"verify-ca" "verify-full"})
+(def verifying-ssl-modes #{"verify-ca" "verify-full"})
 
 (def ^:private jvm-trust-store-factory "org.postgresql.ssl.DefaultJavaSSLFactory")
 

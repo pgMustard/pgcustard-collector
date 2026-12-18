@@ -22,20 +22,20 @@ What might still be sensitive:
 - The database added in pgCustard, and a collector token for it.
 - A monitoring user with `pg_monitor`, and optionally `pg_stat_statements`. See our [setup guides](https://pgcustard.com/docs#setup-guides).
 - Outbound HTTPS to app.pgcustard.com, directly or through a proxy.
-- 1GB of memory (usual use is 150–250MB).
+- 1GB of memory, even if monitoring several databases (usual use is 150–250MB).
 
 ## Run it
 
 Put the settings in a file, for example `collector.env`:
 
 ```
-PGHOST=db.internal
+PGHOST=db.example.com
 PGDATABASE=app
 PGUSER=pgcustard
 PGPASSWORD=your_password
 PGSSLMODE=verify-full
 PGSSLROOTCERT=/etc/pgcustard/root.crt
-PGCUSTARD_TOKEN=your_token
+PGCUSTARD_TOKEN=pgcustard_your_token
 ```
 
 `print` collects once and prints the payload instead of sending it, and needs no token:
@@ -72,15 +72,71 @@ docker run -d --name pgcustard-collector --restart unless-stopped \
 `docker logs pgcustard-collector` should show something like:
 
 ```
-INFO pgCustard collector 0.1.4 started, collecting from db.internal:5432/app every 30s and sending to https://app.pgcustard.com
+INFO pgCustard collector 0.1.5 started, collecting from db.example.com:5432/app every 30s and sending to https://app.pgcustard.com
 INFO collected in 812ms, 1 sent, 0 waiting
 ```
 
 The collector logs a line per collection. Problems are logged once, and again when they clear. We use `WARN` when the collector can continue, and `ERROR` when it can’t.
 
-Payloads wait in `/data` if pgCustard can’t be reached or isn’t accepting them (before you subscribe, for example), and are sent oldest first once that’s resolved. Payloads over 7 days old are deleted, and so are the oldest ones when they take up more than 1GB in total.
+Payloads wait in `/data` if pgCustard can’t be reached or isn’t accepting them (before you subscribe, for example), and are sent oldest first once that’s resolved. Payloads over 7 days old are deleted, and so are the oldest ones when they take up more than 1GB per monitored database.
 
 The `0.1` tag moves to each 0.1.x release, while each release’s full version tag stays put.
+
+## Several databases
+
+One collector can monitor several databases. List them in a file, laid out like Postgres’ [connection service file](https://www.postgresql.org/docs/current/libpq-pgservice.html). Each starts with a name of your choice, in square brackets:
+
+```
+[app]
+host=app-db.example.com
+port=5432
+dbname=app
+user=pgcustard
+sslmode=verify-full
+sslrootcert=/etc/pgcustard/app-ca.crt
+pgcustard_token_file=/etc/pgcustard/app.token
+
+[billing]
+host=billing-db.example.com
+port=5432
+dbname=billing
+user=pgcustard
+sslmode=verify-full
+sslrootcert=/etc/pgcustard/billing-ca.crt
+pgcustard_token_file=/etc/pgcustard/billing.token
+```
+
+Put each setting on its own line, without quotes around the value. The settings are:
+
+| In the file | Equivalent to |
+|---|---|
+| `host` | `PGHOST` |
+| `port` | `PGPORT` |
+| `dbname` | `PGDATABASE` |
+| `user` | `PGUSER` |
+| `password` | `PGPASSWORD` |
+| `sslmode` | `PGSSLMODE` |
+| `sslrootcert` | `PGSSLROOTCERT` |
+| `url` | `PGCUSTARD_DATABASE_URL` |
+| `pgcustard_token` | `PGCUSTARD_TOKEN` |
+| `pgcustard_token_file` | `PGCUSTARD_TOKEN_FILE` |
+
+Put the passwords in a [password file](https://www.postgresql.org/docs/current/libpq-pgpass.html), with a `host:port:database:user:password` line for each database. Then replace the settings in `collector.env` with the paths to both files (to monitor a single database, the settings above are all you need):
+
+```
+PGCUSTARD_DATABASES_FILE=/etc/pgcustard/databases.conf
+PGPASSFILE=/etc/pgcustard/pgpass
+```
+
+The collector runs as user 10001, so make sure that user can read all of these files.
+
+You can still set `PGPORT`, `PGUSER`, `PGSSLMODE`, and `PGSSLROOTCERT` as environment variables, which will act as defaults for databases that don’t specify their own.
+
+Log lines include the database’s name, for example `INFO [app] collected in 812ms, 1 sent, 0 waiting`.
+
+With several databases, `print` needs the name of one, for example `print billing`, while `dry-run` collects from all of them.
+
+Before renaming a database, or moving from environment variables to a file, check that the log says “0 waiting”, as otherwise any waiting payloads won’t be sent.
 
 ## Settings
 
@@ -95,6 +151,7 @@ The `0.1` tag moves to each 0.1.x release, while each release’s full version t
 | `PGSSLROOTCERT` | The certificate authority to trust: a file, or `amazon-rds` or `supabase` for their bundled certificates (without it, `verify-full` trusts the usual public authorities) |
 | `PGCUSTARD_DATABASE_URL` | A `postgres://` URL in place of the settings above. Any it leaves out, like `sslmode`, can still be set on their own. |
 | `PGCUSTARD_TOKEN` | Or `PGCUSTARD_TOKEN_FILE`, the path to a file containing it |
+| `PGCUSTARD_DATABASES_FILE` | The path to a file listing [several databases](#several-databases), in place of the settings for one |
 | `PGCUSTARD_LOG_LEVEL` | `info` (the default), `warn`, or `error` |
 | `HTTPS_PROXY` | A proxy to send through, as `host:port` or `http://host:port` |
 
@@ -106,7 +163,7 @@ These steps limit what the collector can reach, and let you check what it sends.
 
 - **Network:** The collector only needs a connection to your database and outbound HTTPS to app.pgcustard.com. Our responses only say that a payload was stored, or why it wasn’t.
 - **Encryption:** Set `PGSSLMODE` to `verify-full`.
-- **Database role:** Give the collector a role of its own, with `pg_monitor` and nothing else, so it can read statistics but not the data in your tables. Allow it only from the collector’s address in `pg_hba.conf`, for example `hostssl app pgcustard 10.0.5.20/32 scram-sha-256`. The collector keeps one connection open and only reads, so these are safe:
+- **Database role:** Give the collector a role of its own, with `pg_monitor` and nothing else, so it can read statistics but not the data in your tables. Allow it only from the collector’s address in `pg_hba.conf`, for example `hostssl app pgcustard 10.0.5.20/32 scram-sha-256`. The collector keeps one connection open per database and only reads, so these are safe (the limit covers the whole server, so allow two for each database you monitor on it):
 
   ```
   alter role pgcustard connection limit 2;
@@ -123,7 +180,7 @@ These steps limit what the collector can reach, and let you check what it sends.
 To check a release’s code is ours, verify its signature with the release key on our [security page](https://pgcustard.com/security):
 
 ```
-version=0.1.4
+version=0.1.5
 git clone https://github.com/pgmustard/pgcustard-collector.git
 git -C pgcustard-collector checkout -q "v$version"
 curl -fsS https://pgcustard.com/release-key > release-key
@@ -165,8 +222,8 @@ Issues are welcome. We develop the collector alongside pgCustard and copy it her
 
 To report a security issue, please email security@pgcustard.com rather than opening an issue.
 
-## Licence
+## License
 
 Apache 2.0, see [LICENSE](LICENSE).
 
-The libraries the collector includes, and their licences, are in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
+The libraries the collector includes, and their licenses, are in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).

@@ -3,7 +3,7 @@
             [clojure.string :as str]
             [pgcustard.literals :as literals]))
 
-(defn- tagged [query-name sql]
+(defn tagged [query-name sql]
   (str sql "\n/*application='pgcustard',query='" query-name "'*/"))
 
 (def session-counts-query
@@ -38,7 +38,7 @@
 
 (defn- holders-query [{:keys [cluster? slot-inactive-since? query-id?]}]
   (str
-   "with own_xid as (
+   "with oldest_xid_by_pid as (
       select pid, max(age(transactionid)) as xid_age
         from pg_locks
        where locktype = 'transactionid'
@@ -46,7 +46,7 @@
          and granted
        group by pid
     ),
-    holders as (
+    xmin_holders as (
       select case when a.backend_type = 'walsender' then 'standby feedback'
                   else 'backend'
              end                                                              as kind,
@@ -61,9 +61,11 @@
      "nullif(a.query_id, 0)"
      "null::bigint")
    " as query_id,
-             a.datname::text                                                  as database
+             a.datname::text                                                  as database,
+             a.wait_event_type is not distinct from 'Lock'                    as waiting_on_lock,
+             a.xact_start                                                     as started
         from pg_stat_activity a
-        left join own_xid o on o.pid = a.pid
+        left join oldest_xid_by_pid o on o.pid = a.pid
        where a.pid <> pg_backend_pid()
          and (a.backend_xmin is not null or o.xid_age is not null)
          and coalesce(a.backend_type, '') <> 'autovacuum worker'
@@ -93,7 +95,9 @@
              case when s.active then 'active' else 'inactive' end,
              coalesce(s.plugin::text, s.slot_type),
              null::bigint,
-             s.database::text
+             s.database::text,
+             false,
+             null::timestamptz
         from pg_replication_slots s
        where "
    (if cluster?
@@ -104,13 +108,15 @@
       union all
 
       select 'prepared transaction',
-             p.gid::text,
+             p.gid,
              age(p.transaction),
              extract(epoch from now() - p.prepared)::int,
              'prepared',
              p.owner::text,
              null::bigint,
-             p.database::text
+             p.database::text,
+             false,
+             p.prepared
         from pg_prepared_xacts p"
    (when-not cluster?
      "
@@ -120,9 +126,9 @@
     select kind, holder, xid_age, held_secs, state, who, query_id"
    (when cluster? ", database")
    "
-      from holders
+      from xmin_holders
      where xid_age > 0
-     order by xid_age desc
+     order by xid_age desc, waiting_on_lock, started nulls last
      limit 1"))
 
 (defn xmin-holder-query [slot-inactive-since? query-id?]
@@ -161,7 +167,7 @@
         and not (" schema " = '_timescaledb_internal' and starts_with(" table ", 'bgw_'))"))
 
 (def ^:private exclusive-locks-cte
-  "exclusive_locks as materialized (
+  "access_exclusive_locks as materialized (
      select coalesce(array_agg(distinct l.relation), '{}'::oid[]) as relations
        from pg_locks l
       where l.locktype = 'relation'
@@ -236,15 +242,15 @@
             ch.reltuples
        from chunks ch
        join user_tables t on t.relid = ch.oid
-       join sizes z on z.oid = ch.oid
+       join leaf_table_sizes z on z.oid = ch.oid
    ),
-   chunk_density as (
+   median_bytes_per_row as (
      select hypertable, percentile_cont(0.5) within group (order by bytes / reltuples) as bytes_per_row
        from chunk_stats
       where reltuples >= " chunk-density-min-rows "
       group by hypertable
    ),
-   chunk_problems as (
+   chunk_rankings as (
      select s.hypertable,
             s.oid,
             s.bytes,
@@ -256,20 +262,20 @@
             row_number() over (partition by s.hypertable order by s.excess desc, s.oid)       as excess_place
        from (select c.*, coalesce(c.bytes - greatest(c.reltuples, 0) * d.bytes_per_row, 0) as excess
                from chunk_stats c
-               left join chunk_density d on d.hypertable = c.hypertable) s
+               left join median_bytes_per_row d on d.hypertable = c.hypertable) s
    ),
-   chunk_slots as (
+   chunk_priorities as (
      select oid,
             row_number() over (partition by hypertable
                                order by (vacuum_place = 1 and vacuum_debt >= " chunk-vacuum-floor ")
                                         or (analyze_place = 1 and analyze_debt >= " chunk-analyze-floor ")
                                         or (excess_place = 1 and excess >= " chunk-excess-floor ") desc,
                                         bytes desc,
-                                        oid) as slot
-       from chunk_problems
+                                        oid) as priority
+       from chunk_rankings
    ),
    tracked_chunks as materialized (
-     select oid from chunk_slots where slot <= " chunks-tracked-per-hypertable "
+     select oid from chunk_priorities where priority <= " chunks-tracked-per-hypertable "
    ),
    compressed_rows as (
      select c.hypertable_id, sum(z.numrows_pre_compression) as rows
@@ -302,12 +308,12 @@
    " (when hypertables? (str chunk-ctes ",")) "
    locked_relations as materialized (
      select unnest(relations) as oid
-       from exclusive_locks
+       from access_exclusive_locks
      union
      select i.indrelid
        from pg_index i
-       cross join exclusive_locks
-      where i.indexrelid = any (exclusive_locks.relations)
+       cross join access_exclusive_locks
+      where i.indexrelid = any (access_exclusive_locks.relations)
    ),
    user_tables as materialized (
      select c.oid                                    as relid,
@@ -332,7 +338,7 @@
    (when hypertables? "
         and c.oid not in (select oid from compression_tables)") "
    ),
-   members (root, oid, relkind) as (
+   partition_tree (root, oid, relkind) as (
      select relid, relid, relkind
        from user_tables"
    (when hypertables? "
@@ -341,38 +347,38 @@
        from chunks") "
      union all
      select m.root, c.oid, c.relkind
-       from members m
+       from partition_tree m
        join pg_inherits inh on inh.inhparent = m.oid
        join pg_class c on c.oid = inh.inhrelid
       where m.relkind = 'p'
    ),
-   leaves as materialized (
+   leaf_tables as materialized (
      select c.oid,
             c.relkind,
             c.reltoastrelid,
             c.reltuples,
             tc.reltuples                                             as toast_reltuples,
             (locked.oid is not null or toast_locked.oid is not null) as locked
-       from (select distinct oid from members where relkind <> 'p') leaf
+       from (select distinct oid from partition_tree where relkind <> 'p') leaf
        join pg_class c on c.oid = leaf.oid
        left join pg_class tc on tc.oid = c.reltoastrelid
        left join locked_relations locked on locked.oid = c.oid
        left join locked_relations toast_locked on toast_locked.oid = c.reltoastrelid
    ),
-   sizes as materialized (
+   leaf_table_sizes as materialized (
      select oid,
             locked,
             reltuples,
             toast_reltuples,
             case when relkind <> 'f' then pg_stat_get_live_tuples(oid) end      as live_tuples,
             pg_stat_get_live_tuples(reltoastrelid)                              as toast_live_tuples,
-            case when not locked then " (index-main-bytes-sql "leaves.oid") " end           as index_bytes,
-            case when not locked then " (index-main-bytes-sql "leaves.reltoastrelid") " end as toast_index_bytes,
+            case when not locked then " (index-main-bytes-sql "leaf_tables.oid") " end           as index_bytes,
+            case when not locked then " (index-main-bytes-sql "leaf_tables.reltoastrelid") " end as toast_index_bytes,
             case when not locked then pg_relation_size(oid) end                 as main_bytes,
             case when not locked then pg_relation_size(reltoastrelid) end       as toast_main_bytes
-       from leaves
+       from leaf_tables
    ),
-   totals as (
+   table_totals as (
      select m.root,
             bool_or(z.locked)                                                              as locked,
             case when not bool_or(z.locked) then sum(z.index_bytes) end                    as index_bytes,
@@ -387,16 +393,16 @@
             case when bool_or(z.toast_reltuples < 0) then null
                  else sum(coalesce(z.toast_reltuples, 0)::numeric)::bigint
             end                                                                            as toast_catalog_rows
-       from members m
-       join sizes z on z.oid = m.oid
+       from partition_tree m
+       join leaf_table_sizes z on z.oid = m.oid
       group by m.root
    )" (when hypertables? (str ",\n   " tracked-chunks-cte)) "
    select " (if hypertables? "coalesce(ht.schema_name, t.schemaname)" "t.schemaname") " as schema_name,
           " (if hypertables? "coalesce(ht.table_name, t.relname)" "t.relname") "    as table_name,
-          t.relkind::text                as relkind,
+          t.relkind::text                      as relkind,
           " (if hypertables?
-              "coalesce(ht.rows_estimate, totals.live_tuples)"
-              "totals.live_tuples") "    as rows_estimate,
+              "coalesce(ht.rows_estimate, table_totals.live_tuples)"
+              "table_totals.live_tuples") "    as rows_estimate,
           t.n_dead_tup,
           t.n_ins_since_vacuum,
           t.n_tup_ins,
@@ -410,26 +416,26 @@
           t.last_analyze,
           t.last_autoanalyze,
           t.n_mod_since_analyze,
-          totals.index_bytes,
-          totals.toast_bytes,
-          totals.heap_bytes,
-          totals.heap_bytes              as heap_main_bytes,
-          totals.toast_main_bytes,
-          totals.toast_live_tuples,
+          table_totals.index_bytes,
+          table_totals.toast_bytes,
+          table_totals.heap_bytes,
+          table_totals.heap_bytes              as heap_main_bytes,
+          table_totals.toast_main_bytes,
+          table_totals.toast_live_tuples,
           " (if hypertables?
-              "case when ht.oid is null then totals.catalog_rows else ht.rows_estimate::bigint end"
-              "totals.catalog_rows") "   as catalog_rows,
-          totals.toast_catalog_rows,
-          coalesce(totals.locked, false) as locked"
+              "case when ht.oid is null then table_totals.catalog_rows else ht.rows_estimate::bigint end"
+              "table_totals.catalog_rows") "   as catalog_rows,
+          table_totals.toast_catalog_rows,
+          coalesce(table_totals.locked, false) as locked"
    (when hypertables? ",
-          ch.oid::bigint                 as chunk_oid,
+          ch.oid::bigint                       as chunk_oid,
           ht.chunk_count,
           ht.chunk_tup_ins,
           ht.chunk_tup_upd,
           ht.chunk_tup_hot_upd,
           ht.chunk_tup_del") "
      from user_tables t
-     left join totals on totals.root = t.relid
+     left join table_totals on table_totals.root = t.relid
      left join (pg_inherits inh
                 join pg_class pc on pc.oid = inh.inhparent and pc.relkind = 'p'
                 join pg_namespace pn on pn.oid = pc.relnamespace)
@@ -504,7 +510,7 @@
        join pg_index i on i.indrelid = t.oid
        join pg_class c on c.oid = i.indexrelid
    ),
-   hypertable_index_twins as materialized (
+   hypertable_indexes as materialized (
      select s.indexrelid,
             s.indrelid,
             s.relname,
@@ -513,9 +519,9 @@
        from index_shapes s
        join hypertables h on h.oid = s.indrelid
        join pg_index i on i.indexrelid = s.indexrelid
-       cross join exclusive_locks
+       cross join access_exclusive_locks
        cross join lateral (
-         select case when s.indrelid = any (exclusive_locks.relations) then s.indexrelid::text
+         select case when s.indrelid = any (access_exclusive_locks.relations) then s.indexrelid::text
                      else concat_ws(' ', pg_get_expr(i.indexprs, i.indrelid), pg_get_expr(i.indpred, i.indrelid))
                 end as definition
        ) d
@@ -529,13 +535,13 @@
             h.relname as hypertable_index
        from index_shapes s
        join chunks ch on ch.oid = s.indrelid
-       join hypertable_index_twins h on h.indrelid = s.hypertable and h.shape = s.shape
+       join hypertable_indexes h on h.indrelid = s.hypertable and h.shape = s.shape
       order by s.indexrelid,
                s.relname = left(ch.relname || '_' || h.relname, 63)
                  or right(s.relname, length(h.relname)) = h.relname desc,
                h.indexrelid
    ),
-   hypertable_indexes as materialized (
+   hypertable_index_totals as materialized (
      select ci.first_twin,
             bool_or(l.locked)                                                   as locked,
             sum(case when not l.locked then pg_relation_size(ci.indexrelid) end)::bigint as index_bytes,
@@ -545,10 +551,10 @@
             sum(pg_stat_get_tuples_returned(ci.indexrelid))::bigint                     as idx_tup_read,
             sum(pg_stat_get_tuples_fetched(ci.indexrelid))::bigint                      as idx_tup_fetch
        from chunk_indexes ci
-       cross join exclusive_locks
+       cross join access_exclusive_locks
        cross join lateral (
-         select ci.indexrelid = any (exclusive_locks.relations)
-                or ci.indrelid = any (exclusive_locks.relations) as locked
+         select ci.indexrelid = any (access_exclusive_locks.relations)
+                or ci.indrelid = any (access_exclusive_locks.relations) as locked
        ) l
       group by ci.first_twin
    )")
@@ -560,8 +566,8 @@
     select " (if hypertables? "coalesce(ht.schema_name, s.schemaname)" "s.schemaname") " as schema_name,
            " (if hypertables? "coalesce(ht.table_name, s.relname)" "s.relname") "    as table_name,
            s.indexrelname                 as index_name,
-           x.locked,
-           case when not x.locked then pg_relation_size(s.indexrelid)" (when hypertables? " + coalesce(hi.index_bytes, 0)") " end as index_bytes,
+           lock_state.locked,
+           case when not lock_state.locked then pg_relation_size(s.indexrelid)" (when hypertables? " + coalesce(hi.index_bytes, 0)") " end as index_bytes,
            s.idx_scan,
            s.idx_tup_read,
            s.idx_tup_fetch,
@@ -580,9 +586,9 @@
            (ix.indpred is not null)       as is_partial,
            ix.indnatts                    as index_natts,
            " (fillfactor-sql "ci.reloptions") " as fillfactor,
-           b.fixed_width,
-           b.typmod_width,
-           b.unsized_columns,
+           column_widths.fixed_width,
+           column_widths.typmod_width,
+           column_widths.unsized_columns,
            " (if hypertables?
                "coalesce(hi.rows_estimate, pg_stat_get_live_tuples(s.relid))"
                "pg_stat_get_live_tuples(s.relid)") " as rows_estimate,
@@ -591,7 +597,7 @@
                 else ci.reltuples::bigint
            end" (when hypertables? ")") " as catalog_rows,
            (ci.relam = (select oid from pg_am where amname = 'btree')) as is_btree,
-           case when not x.locked then array_to_string(array(
+           case when not lock_state.locked then array_to_string(array(
              select pg_get_indexdef(s.indexrelid, k, false)
              from generate_series(1, ix.indnkeyatts) k
            ), E'\n') end as key_columns,
@@ -599,12 +605,12 @@
              select concat_ws(' ', ix.indcollation[k - 1], ix.indclass[k - 1], ix.indoption[k - 1])
              from generate_series(1, ix.indnkeyatts) k
            ), E'\n') as key_options,
-           case when not x.locked then array_to_string(array(
+           case when not lock_state.locked then array_to_string(array(
              select pg_get_indexdef(s.indexrelid, k, false)
              from generate_series(ix.indnkeyatts + 1, ix.indnatts) k
            ), E'\n') end as included_columns,
-           case when not x.locked then pg_get_expr(ix.indpred, ix.indrelid) end as index_predicate,
-           case when not x.locked then pg_get_indexdef(s.indexrelid) end as index_def"
+           case when not lock_state.locked then pg_get_expr(ix.indpred, ix.indrelid) end as index_predicate,
+           case when not lock_state.locked then pg_get_indexdef(s.indexrelid) end as index_def"
    (when hypertables? ",
            chunk_index.hypertable_index,
            case when ht.oid is not null then coalesce(hi.idx_scan, 0) end      as chunk_idx_scan,
@@ -613,17 +619,17 @@
     from pg_stat_user_indexes s
     join pg_index ix on ix.indexrelid = s.indexrelid
     join pg_class ci on ci.oid = s.indexrelid
-    cross join exclusive_locks"
+    cross join access_exclusive_locks"
    (when hypertables? "
     left join hypertables ht on ht.oid = s.relid
-    left join hypertable_index_twins twin on twin.indexrelid = s.indexrelid
-    left join hypertable_indexes hi on hi.first_twin = twin.first_twin
+    left join hypertable_indexes twin on twin.indexrelid = s.indexrelid
+    left join hypertable_index_totals hi on hi.first_twin = twin.first_twin
     left join chunk_indexes chunk_index on chunk_index.indexrelid = s.indexrelid") "
     cross join lateral (
-      select s.indexrelid = any (exclusive_locks.relations)
-             or s.relid = any (exclusive_locks.relations)" (when hypertables? "
+      select s.indexrelid = any (access_exclusive_locks.relations)
+             or s.relid = any (access_exclusive_locks.relations)" (when hypertables? "
              or coalesce(hi.locked, false)") " as locked
-    ) x
+    ) lock_state
     left join pg_stat_progress_create_index p on p.index_relid = s.indexrelid
     cross join lateral (
       select " column-widths-sql "
@@ -638,7 +644,7 @@
                                          and a2.attrelid = ix.indexrelid
                                          and a2.attnum = k.position
                 left join pg_type typ on typ.oid = coalesce(a1.atttypid, a2.atttypid)) index_columns
-    ) b
+    ) column_widths
     where " (collected-table-sql "s.schemaname" "s.relname")
    (when hypertables? "
       and s.relid not in (select oid from hidden_tables)")))
@@ -699,9 +705,9 @@
              where datname = current_database()) d)")
 
 (def database-snapshot-query
-  (str "select current_setting('server_version_num')::integer::numeric as pg_version,
+  (str "select current_setting('server_version_num')::integer          as pg_version,
           current_database()                                           as database_name,
-          pg_database_size(current_database())::bigint                as database_size,
+          pg_database_size(current_database())                         as database_size,
           " next-xid-sql "                                             as next_xid,
           " pgss-features-sql ",
           to_regclass('pg_stat_statements_info') is not null           as pgss_info_available,

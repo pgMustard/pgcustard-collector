@@ -26,7 +26,7 @@
   (let [payloads (io/file dir "payloads")]
     (spool/prepare! payloads)
     {:mode          mode
-     :mode-dir      dir
+     :database-dir  dir
      :payloads      payloads
      :url           url
      :token         "pgcustard_test"
@@ -102,13 +102,16 @@
           (runner/tick! ctx state (.plusSeconds now secs)))
         (is (= (repeat 3 ["28P01" true]) (map (juxt (comp :sqlstate :failure) :reachable) (spooled ctx))))))))
 
-(defn- summaries [f]
+(defn- logged [f]
   (let [entries (atom [])]
     (log/with-merged-config {:appenders {:println {:enabled? false}
                                          :capture {:enabled? true
                                                    :fn       #(swap! entries conj [(:level %) (force (:msg_ %))])}}}
       (f))
-    (filter #(re-find #"(waiting|dry run)$" (second %)) @entries)))
+    @entries))
+
+(defn- summaries [f]
+  (filter #(re-find #"(waiting|dry run)$" (second %)) (logged f)))
 
 (deftest each-tick-logs-a-summary-at-info
   (with-temp-dir
@@ -364,3 +367,119 @@
          (:ignored-url-params (url-config "postgresql://u@h/app?sslmode=require&channel_binding=require&connect_timeout=10&channel_binding=disable"
                                           {}))))
   (is (= [] (:ignored-url-params (url-config "postgresql://u@h/app" {})))))
+
+(defn- listed-configs
+  ([text mode] (listed-configs text mode {}))
+  ([text mode env]
+   (with-temp-dir
+     (fn [dir]
+       (let [file (io/file dir "databases.conf")]
+         (spit file text)
+         (runner/configs (assoc env "PGCUSTARD_DATABASES_FILE" (.getPath file) "PGCUSTARD_DATA_DIR" "/data") mode))))))
+
+(def ^:private two-databases
+  "[app]
+host=db.internal
+dbname=app
+pgcustard_token=pgcustard_app
+
+[billing]
+url=postgres://reporter:secret@billing.internal:6432/billing?sslmode=require
+pgcustard_token=pgcustard_billing
+")
+
+(def ^:private shared-env {"PGUSER" "pgcustard" "PGSSLMODE" "verify-full" "PGSSLROOTCERT" "system"})
+
+(deftest a-databases-file-lists-several-databases
+  (let [{[app billing :as databases] :databases :as configs} (listed-configs two-databases :live shared-env)]
+    (is (empty? (runner/problems configs)))
+    (is (= 2 (count databases)))
+    (is (= ["app" "billing"] (map :name databases)))
+    (is (= ["pgcustard_app" "pgcustard_billing"] (map :token databases)))
+    (testing "shared settings come from the environment, unless the database has its own"
+      (is (= {:host "db.internal" :port nil :database "app" :user "pgcustard" :password nil
+              :sslmode "verify-full" :sslrootcert "system"}
+             (:connection app)))
+      (is (= ["reporter" "require"] ((juxt :user :sslmode) (:connection billing)))))
+    (testing "a shared certificate authority is left out where it can't apply"
+      (is (nil? (:sslrootcert (:connection billing)))))
+    (testing "each has its own folder"
+      (is (= ["/data/live/databases/app" "/data/live/databases/billing"] (map #(str (:database-dir %)) databases)))
+      (is (= ["/data/live/databases/app/payloads" "/data/live/databases/billing/payloads"]
+             (map #(str (:payloads %)) databases))))))
+
+(deftest without-a-databases-file-the-data-directory-is-laid-out-as-before
+  (let [{[{:keys [name database-dir payloads]} :as databases] :databases}
+        (runner/configs {"PGHOST" "h" "PGCUSTARD_DATA_DIR" "/data"} :live)]
+    (is (= 1 (count databases)))
+    (is (nil? name))
+    (is (= ["/data/live" "/data/live/payloads"] (map str [database-dir payloads])))))
+
+(deftest a-listed-database-problem-names-the-database-and-the-setting
+  (let [problems #(runner/problems (listed-configs % :live %2))]
+    (doseq [[text env setting] [["[app]\ndbname=d\nuser=u\nsslmode=require\npgcustard_token=t" {} "host"]
+                                ["[app]\nhost=h\ndbname=d\nuser=u\nsslmode=require" {} "pgcustard_token_file"]
+                                ["[app]\nhost=h\ndbname=d\nuser=u\npgcustard_token=t" {"PGSSLMODE" "sometimes"} "PGSSLMODE"]
+                                ["[app]\nurl=mysql://h/d\npgcustard_token=t" {} "url"]]
+            :let [[problem & others] (problems text env)]]
+      (is (empty? others) text)
+      (is (str/starts-with? problem "[app] ") text)
+      (is (str/includes? problem setting) text))))
+
+(deftest what-makes-a-database-itself-is-only-set-in-its-own-section
+  (doseq [env-name ["PGHOST" "PGDATABASE" "PGPASSWORD" "PGCUSTARD_DATABASE_URL" "PGCUSTARD_TOKEN" "PGCUSTARD_TOKEN_FILE"]]
+    (let [configs (listed-configs two-databases :live (assoc shared-env env-name "hunter2"))]
+      (is (= [{:issue :set-outside-file :setting env-name}] (:issues configs)))
+      (is (= 1 (count (runner/problems configs))))
+      (is (not-any? #(str/includes? % "hunter2") (runner/problems configs))))))
+
+(deftest two-databases-cant-send-with-one-token
+  (let [text "[app]\nurl=postgres://u@h/app\npgcustard_token=t\n[billing]\nurl=postgres://u@h/billing\npgcustard_token=t\n[crm]\nurl=postgres://u@h/crm\npgcustard_token=other"
+        env  {"PGSSLMODE" "require"}]
+    (is (= [{:issue :reused-token :names ["app" "billing"]}] (:issues (listed-configs text :live env))))
+    (testing "a dry run sends nothing, so it isn't checked"
+      (is (empty? (runner/problems (listed-configs text :dry-run env)))))))
+
+(deftest a-databases-file-the-collector-cant-read-stops-it
+  (is (= 1 (count (runner/problems (runner/configs {"PGCUSTARD_DATABASES_FILE" "/no/such/file"} :live)))))
+  (testing "without repeating a line that might hold a password"
+    (is (not-any? #(str/includes? % "hunter2")
+                  (runner/problems (listed-configs "[app]\nhunter2\npassword=hunter2\npassword=hunter2" :live))))))
+
+(deftest a-databases-file-problem-says-which-line-to-look-at
+  (doseq [[text line] [["host=h" 1]
+                       ["\n[app]\nhost" 3]
+                       ["[a b]" 1]
+                       ["[app]\nhost=h\n[App]" 3]
+                       ["[app]\nhost=h\nhost=i" 3]]]
+    (is (str/includes? (first (runner/problems (listed-configs text :print))) (str "line " line " ")) text)))
+
+(deftest settings-in-the-databases-file-the-collector-ignores-are-named
+  (let [{:keys [databases ignored-settings]} (listed-configs "[app]\nconnect_timeout=10\nhost=h" :print {"PGSSLCERT" "/c.crt"})]
+    (is (= ["connect_timeout"] (:ignored-settings (first databases))))
+    (is (= ["PGSSLCERT"] ignored-settings))))
+
+(deftest a-setting-under-a-likely-wrong-name-is-warned-about-with-the-right-one
+  (let [{[database] :databases} (listed-configs "[app]\ntoken=t\ntoken_file=/t\ndatabase=d\nconnect_timeout=10" :dry-run)
+        warnings                (map second (logged #(#'runner/warn-of-ignored-settings! database)))]
+    (is (= [nil "dbname" "pgcustard_token" "pgcustard_token_file"]
+           (map #(second (re-find #"\(.* (\w+)\)$" %)) warnings)))))
+
+(deftest one-database-can-be-picked-out-to-print
+  (let [names   #(map :name (:databases %))
+        configs (listed-configs two-databases :print shared-env)
+        single  (runner/configs {"PGHOST" "h" "PGDATABASE" "d" "PGUSER" "u" "PGSSLMODE" "require"} :print)]
+    (is (= ["billing"] (names (runner/only-database configs "billing"))))
+    (is (empty? (runner/problems (runner/only-database single nil))))
+    (testing "the only one needs no name"
+      (is (= ["app"] (names (runner/only-database (listed-configs "[app]\nhost=h" :print) nil)))))
+    (doseq [[configs wanted] [[configs nil] [configs "crm"] [single "app"]]]
+      (is (= 1 (count (runner/problems (runner/only-database configs wanted)))) (str wanted)))
+    (testing "an empty file is the only problem"
+      (is (= 1 (count (runner/problems (runner/only-database (listed-configs "" :print) "app"))))))))
+
+(deftest log-lines-name-the-database-when-there-are-several
+  (let [line (fn [context]
+               (#'runner/log-line {:level :info :msg_ (delay "collected") :instant (java.util.Date. 0) :context context}))]
+    (is (= "1970-01-01T00:00:00Z INFO [app] collected" (line {:database "app"})))
+    (is (= "1970-01-01T00:00:00Z INFO collected" (line {:database nil})))))

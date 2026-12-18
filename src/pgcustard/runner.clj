@@ -2,6 +2,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [pgcustard.collect-once :as collect-once]
+            [pgcustard.databases-file :as databases-file]
             [pgcustard.errors :as errors]
             [pgcustard.history :as history]
             [pgcustard.payload :as payload]
@@ -33,14 +34,33 @@
 (defn- log-level [setting]
   (some-> setting str/lower-case log-levels keyword))
 
-(def ^:private connection-env-names
+(def ^:private connection-settings [:host :port :database :user :password :sslmode :sslrootcert])
+
+(def ^:private env-names
   {:host        "PGHOST"
    :port        "PGPORT"
    :database    "PGDATABASE"
    :user        "PGUSER"
    :password    "PGPASSWORD"
    :sslmode     "PGSSLMODE"
-   :sslrootcert "PGSSLROOTCERT"})
+   :sslrootcert "PGSSLROOTCERT"
+   :url         "PGCUSTARD_DATABASE_URL"
+   :token       "PGCUSTARD_TOKEN"
+   :token-file  "PGCUSTARD_TOKEN_FILE"})
+
+(def ^:private databases-file-names
+  {:host        "host"
+   :port        "port"
+   :database    "dbname"
+   :user        "user"
+   :password    "password"
+   :sslmode     "sslmode"
+   :sslrootcert "sslrootcert"
+   :url         "url"
+   :token       "pgcustard_token"
+   :token-file  "pgcustard_token_file"})
+
+(def ^:private shareable-settings [:port :user :sslmode :sslrootcert])
 
 (def ^:private database-url-scheme #"(?i)\Apostgres(?:ql)?://")
 
@@ -84,13 +104,21 @@
        :ignored  (into [] (comp (map first) (remove database-url-params) (distinct)) params)})
     {:issue :scheme}))
 
-(defn- connection-settings [env]
-  (let [url                              (env "PGCUSTARD_DATABASE_URL")
-        from-env                         (update-vals connection-env-names env)
-        {:keys [settings ignored issue]} (when-not (str/blank? url) (parse-database-url url))]
-    {:connection         (merge from-env settings)
-     :from-database-url  (set (keys settings))
-     :set-twice          (filterv #(not (str/blank? (from-env %))) (sort (keys settings)))
+(defn- inherited [defaults {:keys [sslmode] :as own}]
+  (cond-> (apply dissoc defaults (keys own))
+    (and sslmode (not (postgres/verifying-ssl-modes sslmode))) (dissoc :sslrootcert)))
+
+(defn- connection-config [settings defaults]
+  (let [url                       (:url settings)
+        separate                  (select-keys settings connection-settings)
+        {from-url :settings
+         :keys    [ignored issue]} (when-not (str/blank? url) (parse-database-url url))
+        own                       (merge separate from-url)
+        shared                    (inherited defaults own)]
+    {:connection         (merge (zipmap connection-settings (repeat nil)) shared own)
+     :inherited          (keys shared)
+     :from-database-url  (set (keys from-url))
+     :set-twice          (filterv #(not (str/blank? (separate %))) (sort (keys from-url)))
      :database-url-issue issue
      :ignored-url-params (or ignored [])}))
 
@@ -103,17 +131,21 @@
 
 (defn- file-contents [path]
   (when-not (str/blank? path)
-    (try (str/trim (slurp path))
+    (try (slurp path)
          (catch Exception _ ::unreadable))))
 
-(defn- token-settings [env]
-  {:env       (env "PGCUSTARD_TOKEN")
-   :file      (env "PGCUSTARD_TOKEN_FILE")
-   :from-file (file-contents (env "PGCUSTARD_TOKEN_FILE"))})
+(defn- trimmed-contents [path]
+  (let [contents (file-contents path)]
+    (cond-> contents (string? contents) str/trim)))
 
-(defn- resolved-token [{:keys [env from-file]}]
-  (cond (not (str/blank? env)) env
-        (string? from-file)    from-file))
+(defn- token-settings [{:keys [token token-file]}]
+  {:inline    token
+   :file      token-file
+   :from-file (trimmed-contents token-file)})
+
+(defn- resolved-token [{:keys [inline from-file]}]
+  (cond (not (str/blank? inline)) inline
+        (string? from-file)       from-file))
 
 (defn- proxy-setting [env]
   (first (for [name  ["HTTPS_PROXY" "https_proxy"]
@@ -126,22 +158,86 @@
     (let [parsed (sender/parse-proxy (:value setting))]
       (when-not (:issue parsed) parsed))))
 
+(defn- mode-dir [env mode]
+  (some->> (mode-directories mode) (io/file (or (env "PGCUSTARD_DATA_DIR") "pgcustard-collector"))))
+
+(defn- collector-config [env mode]
+  (let [url   (str/replace (or (env "PGCUSTARD_URL") default-url) #"/+$" "")
+        proxy (proxy-setting env)]
+    {:mode          mode
+     :url           url
+     :proxy-setting proxy
+     :proxy         (proxy-for url proxy)
+     :log-level     (env "PGCUSTARD_LOG_LEVEL")}))
+
+(defn- database-config [settings defaults database-dir]
+  (let [tokens (token-settings settings)]
+    (merge (connection-config settings defaults)
+           {:token-settings tokens
+            :token          (resolved-token tokens)
+            :database-dir   database-dir
+            :payloads       (some-> database-dir (io/file "payloads"))})))
+
+(defn- settings-from [names lookup]
+  (into {} (filter (comp some? val)) (update-vals names lookup)))
+
+(defn- unread-env-settings [env]
+  (filterv #(not (str/blank? (env %))) ignored-libpq-settings))
+
 (defn config [env mode]
-  (let [mode-dir (some->> (mode-directories mode) (io/file (or (env "PGCUSTARD_DATA_DIR") "pgcustard-collector")))
-        tokens   (token-settings env)
-        url      (str/replace (or (env "PGCUSTARD_URL") default-url) #"/+$" "")
-        proxy    (proxy-setting env)]
-    (merge (connection-settings env)
-           {:mode             mode
-            :ignored-settings (filterv #(not (str/blank? (env %))) ignored-libpq-settings)
-            :url              url
-            :proxy-setting    proxy
-            :proxy            (proxy-for url proxy)
-            :token-settings   tokens
-            :token            (resolved-token tokens)
-            :mode-dir         mode-dir
-            :payloads         (some-> mode-dir (io/file "payloads"))
-            :log-level        (env "PGCUSTARD_LOG_LEVEL")})))
+  (merge (collector-config env mode)
+         (database-config (settings-from env-names env) {} (mode-dir env mode))
+         {:names            env-names
+          :ignored-settings (unread-env-settings env)}))
+
+(defn- listed-database-config [env mode defaults {:keys [name settings]}]
+  (let [database (database-config (settings-from databases-file-names settings)
+                                  defaults
+                                  (some-> (mode-dir env mode) (io/file "databases" name)))]
+    (merge (collector-config env mode)
+           database
+           {:name             name
+            :names            (merge databases-file-names (select-keys env-names (:inherited database)))
+            :ignored-settings (vec (sort (remove (set (vals databases-file-names)) (keys settings))))})))
+
+(defn- set-outside-databases-file [env]
+  (for [env-name (sort (vals (apply dissoc env-names shareable-settings)))
+        :when    (not (str/blank? (env env-name)))]
+    {:issue :set-outside-file :setting env-name}))
+
+(defn- reused-tokens [databases]
+  (for [[_ sharing] (group-by :token (remove (comp str/blank? :token) databases))
+        :when       (next sharing)]
+    {:issue :reused-token :names (mapv :name sharing)}))
+
+(defn- listed-configs [env mode path contents]
+  (let [{:keys [databases issues]} (if (= ::unreadable contents)
+                                     {:issues [{:issue :unreadable-file :path path}]}
+                                     (databases-file/parse contents))
+        defaults                   (settings-from (select-keys env-names shareable-settings) env)
+        configs                    (mapv #(listed-database-config env mode defaults %) databases)]
+    {:databases        configs
+     :ignored-settings (unread-env-settings env)
+     :issues           (concat issues
+                               (set-outside-databases-file env)
+                               (when (= :live mode) (reused-tokens configs)))}))
+
+(defn configs [env mode]
+  (let [path (env "PGCUSTARD_DATABASES_FILE")]
+    (if-let [contents (file-contents path)]
+      (listed-configs env mode path contents)
+      {:databases [(config env mode)]})))
+
+(defn only-database [{:keys [databases] :as configs} wanted]
+  (let [matching (filterv #(= wanted (:name %)) databases)]
+    (cond
+      (empty? databases)                          configs
+      (and (nil? wanted) (= 1 (count databases))) configs
+      (seq matching)                              (assoc configs :databases matching)
+      :else                                       (-> (assoc configs :databases [])
+                                                      (update :issues conj {:issue  :no-such-database
+                                                                            :wanted wanted
+                                                                            :names  (keep :name databases)})))))
 
 (defn- sends-securely? [url]
   (let [^URI uri (try (URI. url) (catch Exception _ nil))]
@@ -158,46 +254,46 @@
    :sslmode     "sslmode"
    :sslrootcert "sslrootcert"})
 
-(defn- connection-problem [from-database-url {:keys [setting issue value]}]
+(defn- connection-problem [names from-database-url {:keys [setting issue value]}]
   (let [named (fn [k] (if (from-database-url k)
-                        (str (database-url-parts k) " in PGCUSTARD_DATABASE_URL")
-                        (connection-env-names k)))]
+                        (str (database-url-parts k) " in " (names :url))
+                        (names k)))]
     (case [setting issue]
-      [:host :not-set]                     "PGHOST isn't set"
+      [:host :not-set]                     (str (names :host) " isn't set")
       [:host :invalid]                     (str (named :host) " isn't a hostname or IP address")
       [:port :invalid]                     (str (named :port) " isn't a number from 1 to 65535")
-      [:database :not-set]                 "PGDATABASE isn't set"
+      [:database :not-set]                 (str (names :database) " isn't set")
       [:database :invalid]                 (str (named :database) " can only contain letters, digits, and _ $ . -")
-      [:user :not-set]                     "PGUSER isn't set"
-      [:sslmode :not-set]                  "PGSSLMODE isn't set (it must be verify-full, verify-ca, require, or disable)"
+      [:user :not-set]                     (str (names :user) " isn't set")
+      [:sslmode :not-set]                  (str (names :sslmode) " isn't set (it must be verify-full, verify-ca, require, or disable)")
       [:sslmode :invalid]                  (str (named :sslmode) " must be verify-full, verify-ca, require, or disable")
       [:sslmode :verify-ca-needs-root]     (str (if (from-database-url :sslmode)
-                                                  "sslmode verify-ca in PGCUSTARD_DATABASE_URL"
-                                                  "PGSSLMODE verify-ca")
-                                                " needs PGSSLROOTCERT set to the certificate authority to trust")
+                                                  (str "sslmode verify-ca in " (names :url))
+                                                  (str (names :sslmode) " verify-ca"))
+                                                " needs " (names :sslrootcert) " set to the certificate authority to trust")
       [:sslrootcert :empty]                (str (named :sslrootcert) " is set but empty")
       [:sslrootcert :needs-verifying-mode] (str (named :sslrootcert) " needs "
-                                                (if (from-database-url :sslmode) "sslmode" "PGSSLMODE")
+                                                (if (from-database-url :sslmode) "sslmode" (names :sslmode))
                                                 " verify-full or verify-ca")
       [:sslrootcert :unreadable]           (str (named :sslrootcert) " isn't a readable file: " value))))
 
-(defn- database-url-problems [{:keys [connection from-database-url set-twice database-url-issue]}]
+(defn- connection-problems [{:keys [connection names from-database-url set-twice database-url-issue]}]
   (if database-url-issue
-    ["PGCUSTARD_DATABASE_URL must start with postgres:// or postgresql://"]
-    (into (mapv #(str "PGCUSTARD_DATABASE_URL and " (connection-env-names %) " both set " (database-url-parts %))
+    [(str (names :url) " must start with postgres:// or postgresql://")]
+    (into (mapv #(str (names :url) " and " (names %) " both set " (database-url-parts %))
                 set-twice)
-          (map #(connection-problem from-database-url %))
+          (map #(connection-problem names from-database-url %))
           (postgres/connection-issues connection))))
 
-(defn- token-problem [{:keys [env file from-file]}]
-  (let [env?  (not (str/blank? env))
-        file? (not (str/blank? file))]
+(defn- token-problem [names {:keys [inline file from-file]}]
+  (let [inline? (not (str/blank? inline))
+        file?   (not (str/blank? file))]
     (cond
-      (and env? file?)           "PGCUSTARD_TOKEN and PGCUSTARD_TOKEN_FILE are both set"
-      env?                       nil
-      (not file?)                "neither PGCUSTARD_TOKEN nor PGCUSTARD_TOKEN_FILE is set"
-      (= ::unreadable from-file) (str "PGCUSTARD_TOKEN_FILE isn't a readable file: " file)
-      (str/blank? from-file)     (str "PGCUSTARD_TOKEN_FILE names an empty file: " file))))
+      (and inline? file?)        (str (names :token) " and " (names :token-file) " are both set")
+      inline?                    nil
+      (not file?)                (str "neither " (names :token) " nor " (names :token-file) " is set")
+      (= ::unreadable from-file) (str (names :token-file) " isn't a readable file: " file)
+      (str/blank? from-file)     (str (names :token-file) " names an empty file: " file))))
 
 (defn- proxy-problem [{:keys [name value]}]
   (case (:issue (sender/parse-proxy value))
@@ -205,19 +301,55 @@
     :credentials (str name " includes a username or password, which the collector can't use")
     nil))
 
-(defn config-problems [{:keys [mode url token-settings proxy-setting] :as config}]
-  (cond-> (database-url-problems config)
+(defn- bracketed [database-name]
+  (str "[" database-name "]"))
+
+(defn- labeled [database-name text]
+  (if database-name
+    (str (bracketed database-name) " " text)
+    text))
+
+(defn- database-problems [{:keys [mode name names token-settings] :as config}]
+  (map #(labeled name %)
+       (cond-> (connection-problems config)
+         (and (= :live mode) (token-problem names token-settings))
+         (conj (token-problem names token-settings)))))
+
+(defn- collector-problems [{:keys [mode url proxy-setting] :as config}]
+  (cond-> []
     (and (not (str/blank? (:log-level config))) (nil? (log-level (:log-level config))))
     (conj "PGCUSTARD_LOG_LEVEL must be info, warn, or error")
-
-    (and (= :live mode) (token-problem token-settings))
-    (conj (token-problem token-settings))
 
     (and (= :live mode) (not (sends-securely? url)))
     (conj "PGCUSTARD_URL must start with https://, or http:// for localhost")
 
     (and (= :live mode) proxy-setting (proxy-problem proxy-setting))
     (conj (proxy-problem proxy-setting))))
+
+(defn config-problems [config]
+  (concat (database-problems config) (collector-problems config)))
+
+(defn- databases-file-problem [{:keys [issue line name names setting path wanted]}]
+  (let [on-line (str "PGCUSTARD_DATABASES_FILE line " line)]
+    (case issue
+      :unreadable-file     (str "PGCUSTARD_DATABASES_FILE isn't a readable file: " path)
+      :no-databases        "PGCUSTARD_DATABASES_FILE doesn't list any databases"
+      :setting-before-name (str on-line " is a setting, but comes before any [name]")
+      :unreadable-line     (str on-line " isn't a [name], a setting=value, or a # comment")
+      :unusable-name       (str on-line " has a name the collector can't use (up to 63 letters, digits, and _ . -, not starting with a dot)")
+      :repeated-name       (str on-line " repeats the name " (bracketed name) " (upper and lower case count as the same)")
+      :repeated-setting    (str on-line " sets " setting " for " (bracketed name) " a second time")
+      :set-outside-file    (str setting " is set, but with PGCUSTARD_DATABASES_FILE it must be set for each database in that file instead")
+      :reused-token        (str (str/join " and " (map bracketed names)) " have the same token, but each database needs its own")
+      :no-such-database    (cond
+                             (empty? names) "print only takes a name when PGCUSTARD_DATABASES_FILE is set"
+                             (nil? wanted)  (str "print needs the name of one database: " (str/join ", " names))
+                             :else          (str "PGCUSTARD_DATABASES_FILE doesn't list a database named " wanted ", only: " (str/join ", " names))))))
+
+(defn problems [{:keys [databases issues]}]
+  (concat (map databases-file-problem issues)
+          (mapcat database-problems databases)
+          (collector-problems (first databases))))
 
 (defn- report! [{:keys [level message]}]
   (if (= :error level)
@@ -260,16 +392,16 @@
          :message (str "can't reach pgCustard, so payloads are being kept to send later - " error)}
 
         (= "invalid_token" code)
-        (reply :error "pgCustard doesn't recognise the token (it may have been revoked), so payloads will be kept until it's replaced")
+        (reply :error "pgCustard doesn't recognize the token (it may have been revoked), so payloads will be kept until it's replaced")
 
         (= "monitoring_off" code)
         (reply :error "monitoring is off for this database in pgCustard, so payloads are being kept in case it's switched on")
 
         (= "not_subscribed" code)
-        (reply :warn "pgCustard recognises the token, but your organisation hasn't subscribed yet, so payloads are being kept to send once it does")
+        (reply :warn "pgCustard recognizes the token, but your organization hasn't subscribed yet, so payloads are being kept to send once it does")
 
         (= "subscription_inactive" code)
-        (reply :error "your organisation's pgCustard subscription isn't active, so payloads are being kept in case it's restarted")
+        (reply :error "your organization's pgCustard subscription isn't active, so payloads are being kept in case it's restarted")
 
         (= "ahead_of_server_clock" code)
         (reply :warn "this machine's clock is over a minute ahead of pgCustard's, so the payload will be resent soon")
@@ -284,8 +416,8 @@
         :else
         (reply :warn (str "pgCustard replied " status (some->> code (str " ")) ", so payloads are being kept to send later"))))))
 
-(defn- history-file [mode-dir]
-  (io/file mode-dir "history.json"))
+(defn- history-file [database-dir]
+  (io/file database-dir "history.json"))
 
 (defn- millis [nanos]
   (str (quot nanos 1000000) "ms"))
@@ -302,7 +434,10 @@
     (str (when (pos? sent) (str sent " sent, ")) waiting " waiting")
     (str waiting " kept for the dry run")))
 
-(defn tick! [{:keys [mode mode-dir payloads url] :as ctx} runner ^Instant now]
+;; Encoding needs several times a payload's size in heap, so databases take turns
+(def ^:private encoding-lock (Object.))
+
+(defn tick! [{:keys [mode database-dir payloads url] :as ctx} runner ^Instant now]
   (let [history                                 (:history @runner)
         collect!                                (:collect! ctx)
         started                                 (System/nanoTime)
@@ -311,10 +446,11 @@
                                                   runner now)
         collecting-nanos                        (- (System/nanoTime) started)]
     (track! runner :collecting (collection-problem collected error) "collecting successfully again")
-    (spool/add! payloads at (payload/gzip (payload/encode (Timestamp/from ^Instant at) (polling/reported result))))
+    (spool/add! payloads at (locking encoding-lock
+                              (payload/gzip (payload/encode (Timestamp/from ^Instant at) (polling/reported result)))))
     (when collected
       (let [updated (history/record history at collected)]
-        (history/save! (history-file mode-dir) updated)
+        (history/save! (history-file database-dir) updated)
         (swap! runner assoc :history updated)))
     (spool/enforce-caps! payloads now spool/max-total-bytes)
     (let [sending (when (= :live mode)
@@ -342,29 +478,36 @@
          (str " and sending to " url (some->> proxy sender/proxy-address (str " through the proxy at ")))
          " for a dry run, so nothing will be sent")))
 
-(defn- configured [mode]
-  (let [ctx (config #(System/getenv %) mode)]
-    (doseq [setting (:ignored-settings ctx)]
-      (log/warn (str setting " is set, but the collector doesn't read it, so it has no effect")))
-    (doseq [param (:ignored-url-params ctx)]
-      (log/warn (str "PGCUSTARD_DATABASE_URL includes " param ", but the collector doesn't read it, so it has no effect")))
-    (when-let [problems (seq (config-problems ctx))]
-      (apply exit! 2 problems))
-    ctx))
+(def ^:private likely-settings
+  {"token" "pgcustard_token" "token_file" "pgcustard_token_file" "database" "dbname"})
 
-(defn- lock-data-dir! [mode-dir payloads]
+(defn- warn-of-ignored-settings! [{:keys [ignored-settings ignored-url-params names]}]
+  (doseq [setting ignored-settings]
+    (log/warn (str setting " is set, but the collector doesn't read it, so it has no effect"
+                   (some->> (likely-settings setting) (format " (you probably want %s)")))))
+  (doseq [param ignored-url-params]
+    (log/warn (str (names :url) " includes " param ", but the collector doesn't read it, so it has no effect"))))
+
+(defn- checked [{:keys [databases] :as configs}]
+  (warn-of-ignored-settings! configs)
+  (doseq [database databases]
+    (log/with-context {:database (:name database)}
+      (warn-of-ignored-settings! database)))
+  (when-let [problems (seq (problems configs))]
+    (apply exit! 2 problems))
+  databases)
+
+(defn- lock-data-dir! [mode-dir databases]
   (try (spool/prepare! mode-dir)
-       (spool/prepare! payloads)
+       (doseq [{:keys [payloads]} databases]
+         (spool/prepare! payloads))
        (spool/lock! (io/file mode-dir "lock"))
        (catch AccessDeniedException e
          (exit! 2 (str "can't write to " (.getFile e) ", so the collector is stopping")))))
 
-(defn- start! [mode]
-  (let [{:keys [mode-dir payloads connection] :as ctx} (configured mode)
-        lock    (or (lock-data-dir! mode-dir payloads)
-                    (exit! 2 (str "another collector is already using " (.getPath ^File mode-dir) ", so this one is stopping")))
-        db-spec (postgres/data-source connection {:socket-timeout-s postgres/monitored-socket-timeout-s})
-        runner  (atom {:lock lock :history (history/load-state (history-file mode-dir))})
+(defn- collect-forever! [{:keys [database-dir connection] :as ctx} lock first-due]
+  (let [db-spec (postgres/data-source connection {:socket-timeout-s postgres/monitored-socket-timeout-s})
+        runner  (atom {:lock lock :history (history/load-state (history-file database-dir))})
         ctx     (assoc ctx
                        :collect!       (polling/collector (atom nil) db-spec)
                        :probe!         (polling/prober db-spec)
@@ -372,7 +515,8 @@
                        :retry-pause-ms polling/retry-pause-ms
                        :spacing-ms     send-spacing-ms)]
     (log/info (describe-start ctx))
-    (loop [due (System/currentTimeMillis)]
+    (Thread/sleep (long (max 0 (- first-due (System/currentTimeMillis)))))
+    (loop [due first-due]
       (let [following (+ due interval-ms)]
         (try (tick! (assoc ctx :send-until-ms following) runner (current-instant))
              (catch Exception e
@@ -383,8 +527,29 @@
           (Thread/sleep (long (- next now)))
           (recur (long next)))))))
 
-(defn- log-line [{:keys [level msg_ ?err ^Date instant]}]
-  (str (.toInstant instant) " " (str/upper-case (name level)) " " (force msg_)
+(defn- start! [mode]
+  (let [env       #(System/getenv %)
+        databases (checked (configs env mode))
+        mode-dir  (mode-dir env mode)
+        lock      (or (lock-data-dir! mode-dir databases)
+                      (exit! 2 (str "another collector is already using " (.getPath ^File mode-dir) ", so this one is stopping")))
+        started   (System/currentTimeMillis)
+        stopped   (promise)]
+    (doseq [[i database] (map-indexed vector databases)]
+      (future
+        (try (log/with-context {:database (:name database)}
+               (collect-forever! database lock (+ started (quot (* i interval-ms) (count databases)))))
+             (catch Throwable t
+               (deliver stopped t)))))
+    (throw @stopped)))
+
+(defn- print-once! [database-name]
+  (let [[database] (checked (only-database (configs #(System/getenv %) :print) database-name))]
+    (log/with-context {:database (:name database)}
+      (collect-once/print-payload! (:connection database)))))
+
+(defn- log-line [{:keys [level msg_ ?err ^Date instant context]}]
+  (str (.toInstant instant) " " (str/upper-case (name level)) " " (labeled (:database context) (force msg_))
        (when ?err
          (str " - " (errors/error-message ?err)))))
 
@@ -394,10 +559,10 @@
                           :output-fn log-line
                           :appenders {:stderr (log/println-appender {:stream :std-err})})))
 
-(defn -main [& [command]]
+(defn -main [& [command database-name]]
   (configure-logging! (or (log-level (System/getenv "PGCUSTARD_LOG_LEVEL")) :info))
   (case command
     "run"     (start! :live)
     "dry-run" (start! :dry-run)
-    "print"   (System/exit (collect-once/print-payload! (:connection (configured :print))))
+    "print"   (System/exit (print-once! database-name))
     (exit! 2 "expected a command: run (collect and send), dry-run (collect without sending), or print (collect once, print the payload, and don't send it)")))

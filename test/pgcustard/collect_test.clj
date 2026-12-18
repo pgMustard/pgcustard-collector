@@ -283,6 +283,59 @@
         (finally
           (jdbc/execute! db-spec [(str "drop database " other " with (force)")] {:transaction? false}))))))
 
+(deftest a-lock-holder-is-named-over-the-sessions-waiting-on-it
+  (if-not test-postgres-url
+    (is (nil? (System/getenv "CI")) "CI needs PGCUSTARD_TEST_POSTGRES_URL")
+    (let [db-spec (postgres/data-source (connection-from-url test-postgres-url))
+          schema  (str "lock_holder_test_" (System/nanoTime))
+          table   (str schema ".locked")]
+      (jdbc/execute! db-spec [(str "create schema " schema)])
+      (jdbc/execute! db-spec [(str "create table " table " (id int primary key, v int)")])
+      (jdbc/execute! db-spec [(str "insert into " table " values (1, 0)")])
+      (try
+        (with-open [one    (jdbc/get-connection db-spec)
+                    other  (jdbc/get-connection db-spec)
+                    reader (jdbc/get-connection db-spec)]
+          (let [reading                  {:connection reader}
+                by-pid                   (into {} (for [connection [one other]]
+                                                    [(:pg_backend_pid (first (jdbc/query {:connection connection} ["select pg_backend_pid()"])))
+                                                     connection]))
+                [waiter-pid blocker-pid] (map :pid (jdbc/query reading (into ["select pid from pg_stat_activity where pid in (?, ?)"]
+                                                                             (keys by-pid))))
+                waiter                   (by-pid waiter-pid)
+                blocker                  (by-pid blocker-pid)
+                give-up-at               (+ (System/nanoTime) 10000000000)
+                eventually               (fn [read done?]
+                                           (loop []
+                                             (let [value (read)]
+                                               (if (or (done? value) (> (System/nanoTime) give-up-at))
+                                                 value
+                                                 (recur)))))]
+            (.setAutoCommit waiter false)
+            (.setAutoCommit blocker false)
+            (let [holder-once-tied (fn []
+                                     (jdbc/query {:connection waiter} ["select 1"])
+                                     (jdbc/execute! {:connection blocker} [(str "update " table " set v = 1 where id = 1")] {:transaction? false})
+                                     (let [blocked (future (jdbc/execute! {:connection waiter} [(str "update " table " set v = 2 where id = 1")]
+                                                                          {:transaction? false}))]
+                                       (try
+                                         (eventually #(:wait_event_type (first (jdbc/query reading ["select wait_event_type from pg_stat_activity where pid = ?" waiter-pid])))
+                                                     #{"Lock"})
+                                         (when (:tied (first (jdbc/query reading ["select w.backend_xmin = b.backend_xid as tied
+                                                                                     from pg_stat_activity w, pg_stat_activity b
+                                                                                    where w.pid = ? and b.pid = ?"
+                                                                                   waiter-pid blocker-pid])))
+                                           (:holder (eventually #(:optional (collect/database reading))
+                                                                (comp #{(str blocker-pid)} :holder))))
+                                         (finally
+                                           (.rollback blocker)
+                                           (deref blocked 10000 nil)
+                                           (.rollback waiter)))))]
+              (testing "the waiter ties with it on XID age, comes first in pg_stat_activity, and began its transaction earlier"
+                (is (= (str blocker-pid) (eventually holder-once-tied some?)))))))
+        (finally
+          (jdbc/execute! db-spec [(str "drop schema " schema " cascade")]))))))
+
 (deftest a-hypertable-is-collected-as-the-sum-of-its-chunks
   (if-not test-postgres-url
     (is (nil? (System/getenv "CI")) "CI needs PGCUSTARD_TEST_POSTGRES_URL")
