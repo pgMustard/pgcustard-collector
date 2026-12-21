@@ -434,7 +434,6 @@
     (str (when (pos? sent) (str sent " sent, ")) waiting " waiting")
     (str waiting " kept for the dry run")))
 
-;; Encoding needs several times a payload's size in heap, so databases take turns
 (def ^:private encoding-lock (Object.))
 
 (defn tick! [{:keys [mode database-dir payloads url] :as ctx} runner ^Instant now]

@@ -72,7 +72,7 @@ docker run -d --name pgcustard-collector --restart unless-stopped \
 `docker logs pgcustard-collector` should show something like:
 
 ```
-INFO pgCustard collector 0.1.5 started, collecting from db.example.com:5432/app every 30s and sending to https://app.pgcustard.com
+INFO pgCustard collector 0.1.6 started, collecting from db.example.com:5432/app every 30s and sending to https://app.pgcustard.com
 INFO collected in 812ms, 1 sent, 0 waiting
 ```
 
@@ -180,7 +180,7 @@ These steps limit what the collector can reach, and let you check what it sends.
 To check a release’s code is ours, verify its signature with the release key on our [security page](https://pgcustard.com/security):
 
 ```
-version=0.1.5
+version=0.1.6
 git clone https://github.com/pgmustard/pgcustard-collector.git
 git -C pgcustard-collector checkout -q "v$version"
 curl -fsS https://pgcustard.com/release-key > release-key
