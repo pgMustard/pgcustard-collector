@@ -93,6 +93,12 @@
               (map (juxt :table_name identity)))
         rows))
 
+(defn- by-index-in [schema rows]
+  (into {}
+        (comp (filter #(= schema (:schema_name %)))
+              (map (juxt :index_name identity)))
+        rows))
+
 (deftest a-locked-table-is-skipped-rather-than-waited-for
   (if-not test-postgres-url
     (is (nil? (System/getenv "CI")) "CI needs PGCUSTARD_TEST_POSTGRES_URL")
@@ -162,10 +168,7 @@
                                                                              and phase = 'waiting for writers before build'"]))
                                                (> (System/nanoTime) waiting-by))
                                    (recur)))
-                    indexes    (into {}
-                                     (comp (filter #(= schema (:schema_name %)))
-                                           (map (juxt :index_name identity)))
-                                     (collect/indexes read-db false []))]
+                    indexes    (by-index-in schema (collect/indexes read-db false []))]
                 (testing "the copy the reindex is about to build reads as building"
                   (is (= [false true] ((juxt :is_valid :is_building) (indexes "reindexed_id_idx_ccnew")))))
                 (testing "with no reindex running on its table, a copy left behind is still invalid"
@@ -197,6 +200,9 @@
      (str "create index readings_low on " schema ".readings (device) where value < 5")
      (str "alter table " schema ".readings drop column junk")
      (str "create table " schema ".plain (id int primary key)")
+     (str "create table " schema ".parted (id int primary key) partition by range (id)")
+     (str "create table " schema ".parted_1 partition of " schema ".parted for values from (0) to (10)")
+     (str "insert into " schema ".parted select generate_series(1, 5)")
      (str "create table " schema ".readings_empty (at int)")
      (str "create table " schema ".chunk_1_compressed (batch int)")
      (str "insert into " schema ".chunk_1_compressed select generate_series(1, 3)")
@@ -336,6 +342,85 @@
         (finally
           (jdbc/execute! db-spec [(str "drop schema " schema " cascade")]))))))
 
+(defn- partitioned-table-sql [schema]
+  [(str "create schema " schema)
+   (str "create table " schema ".events (id int, at int, account int) partition by range (at)")
+   (str "create table " schema ".events_old partition of " schema ".events for values from (0) to (1000) partition by range (at)")
+   (str "create table " schema ".events_old_1 partition of " schema ".events_old for values from (0) to (500)")
+   (str "create table " schema ".events_old_2 partition of " schema ".events_old for values from (500) to (1000)")
+   (str "create table " schema ".events_new partition of " schema ".events for values from (1000) to (2000)")
+   (str "create index events_account on " schema ".events (account)")
+   (str "create index events_account_again on " schema ".events (account)")
+   (str "create index events_old_id on " schema ".events_old (id)")
+   (str "create index events_new_local on " schema ".events_new (id)")
+   (str "create index events_unfinished on only " schema ".events (at)")
+   (str "create table " schema ".empty_parent (id int primary key) partition by range (id)")
+   (str "insert into " schema ".events select g, g, g % 50 from generate_series(0, 1999) g")
+   (str "update " schema ".events_new set account = 7 where id < 1010")
+   (str "delete from " schema ".events_old_1 where at < 20")
+   (str "analyze " schema ".events")
+   "set enable_seqscan = off"
+   (str "select from " schema ".events_new where account = 3")
+   (str "select from " schema ".events_new where account = 4")
+   "reset enable_seqscan"
+   "select pg_stat_force_next_flush()"])
+
+(deftest a-partitioned-tables-indexes-are-collected-as-the-sum-of-its-partitions
+  (if-not test-postgres-url
+    (is (nil? (System/getenv "CI")) "CI needs PGCUSTARD_TEST_POSTGRES_URL")
+    (let [db-spec (postgres/data-source (connection-from-url test-postgres-url))
+          schema  (str "partitioned_test_" (System/nanoTime))]
+      (with-open [connection (jdbc/get-connection db-spec)]
+        (try
+          (statements! connection (partitioned-table-sql schema))
+          (let [read-db  {:connection connection}
+                _        (collect/configure-session! read-db)
+                indexes  (by-index-in schema (collect/indexes read-db false []))
+                tables   (by-table-in schema (:sizes (collect/tables read-db false)))
+                leaves   ["events_old_1_account_idx" "events_old_2_account_idx" "events_new_account_idx"]
+                scans-of (fn [names] (reduce + (map #(get-in indexes [% :idx_scan]) names)))]
+            (testing "a partitioned index is on its table, with every partition's size, rows, and scans"
+              (let [index (indexes "events_account")]
+                (is (= ["events" true false true] ((juxt :table_name :is_partitioned :locked :is_valid) index)))
+                (is (= (reduce + (map #(get-in indexes [% :index_bytes]) leaves)) (:index_bytes index)))
+                (is (= 1980 (:catalog_rows index)))
+                (is (= (+ (scans-of leaves) (scans-of ["events_old_1_account_idx1" "events_old_2_account_idx1"
+                                                       "events_new_account_idx1"]))
+                       (+ (:chunk_idx_scan index) (:chunk_idx_scan (indexes "events_account_again")))
+                       2))))
+            (testing "its definition recreates it on every partition"
+              (is (= (str "CREATE INDEX events_account ON " schema ".events USING btree (account)")
+                     (get-in indexes ["events_account" :index_def]))))
+            (testing "a partition's index names the topmost index it belongs to, through any sub-partitions"
+              (is (= #{"events_account"} (set (map #(get-in indexes [% :parent_index]) leaves))))
+              (is (= #{false} (set (map #(get-in indexes [% :is_partitioned]) leaves))))
+              (is (every? nil? (map #(get-in indexes [% :chunk_idx_scan]) leaves))))
+            (testing "an index started partway down the tree is on the table it was created on"
+              (is (= ["events_old" true] ((juxt :table_name :is_partitioned) (indexes "events_old_id"))))
+              (is (= "events_old_id" (get-in indexes ["events_old_1_id_idx" :parent_index]))))
+            (testing "a partitioned index that's part of a larger one is left out"
+              (is (not (contains? indexes "events_old_account_idx"))))
+            (testing "an index created on one partition stands alone"
+              (is (= [false nil nil] ((juxt :is_partitioned :parent_index :chunk_idx_scan) (indexes "events_new_local")))))
+            (testing "an index missing from some partitions is invalid"
+              (is (= [false true 0] ((juxt :is_valid :is_partitioned :index_bytes) (indexes "events_unfinished")))))
+            (testing "a partitioned table without partitions still has its indexes"
+              (is (= [true true 0 0] ((juxt :is_partitioned :serves_constraint :index_bytes :chunk_idx_scan)
+                                      (indexes "empty_parent_pkey")))))
+            (testing "writes are summed over the partitions, and only for partitioned tables"
+              (let [writes (juxt :chunk_tup_ins :chunk_tup_upd :chunk_tup_del)]
+                (is (= [2000 10 20] (writes (tables "events"))))
+                (is (= [1000 0 20] (writes (tables "events_old"))))
+                (is (= [0 0 0] (writes (tables "empty_parent"))))
+                (is (= [nil nil nil] (writes (tables "events_new"))))))
+            (testing "a locked partition marks the partitioned index as locked, without a size or definition"
+              (jdbc/with-db-transaction [holder db-spec]
+                (jdbc/execute! holder [(str "lock table " schema ".events_old_1 in access exclusive mode")])
+                (let [index (get (by-index-in schema (collect/indexes read-db false [])) "events_account")]
+                  (is (= [true nil nil] ((juxt :locked :index_bytes :index_def) index)))))))
+          (finally
+            (statements! connection [(str "drop schema if exists " schema " cascade")])))))))
+
 (deftest a-hypertable-is-collected-as-the-sum-of-its-chunks
   (if-not test-postgres-url
     (is (nil? (System/getenv "CI")) "CI needs PGCUSTARD_TEST_POSTGRES_URL")
@@ -355,17 +440,14 @@
                 collected  (collect/tables read-db true)
                 tables     (by-table-in schema (:sizes collected))
                 all-indexes (collect/indexes read-db true (:sizes collected))
-                indexes    (into {}
-                                 (comp (filter #(= schema (:schema_name %)))
-                                       (map (juxt :index_name identity)))
-                                 all-indexes)
+                indexes    (by-index-in schema all-indexes)
                 sizes-of   (fn [k names] (reduce + (map #(get-in indexes [% k]) names)))
                 hypertable (tables "readings")]
             (testing "the catalog's presence turns the roll-up on"
               (is (true? available?)))
             (testing "the chunk with dead rows is tracked, with the largest filling the other slots"
-              (is (= #{"readings" "readings_empty" "plain" "chunk_2" "chunk_4" "chunk_5"} (set (keys tables))))
-              (is (= #{"readings" "readings_empty" "plain" "chunk_2" "chunk_4" "chunk_5"}
+              (is (= #{"readings" "readings_empty" "plain" "parted" "parted_1" "chunk_2" "chunk_4" "chunk_5"} (set (keys tables))))
+              (is (= #{"readings" "readings_empty" "plain" "parted_1" "chunk_2" "chunk_4" "chunk_5"}
                      (set (keys (by-table-in schema (:shapes collected)))))))
             (testing "a tracked chunk names its hypertable"
               (is (= [schema "readings"] ((juxt :parent_schema :parent_table) (tables "chunk_5"))))
@@ -400,6 +482,12 @@
               (is (true? (get-in indexes ["readings_device_at" :is_valid]))))
             (testing "an ordinary table's index isn't a hypertable's"
               (is (nil? (get-in indexes ["plain_pkey" :chunk_idx_scan]))))
+            (testing "partitioned tables are summed alongside hypertables"
+              (is (= [true nil 0] ((juxt :is_partitioned :hypertable_index :chunk_idx_scan) (indexes "parted_pkey"))))
+              (is (= ["parted_pkey" nil] ((juxt :parent_index :hypertable_index) (indexes "parted_1_pkey"))))
+              (is (= [5 nil] ((juxt :chunk_tup_ins :chunk_count) (tables "parted")))))
+            (testing "a hypertable's index isn't a partitioned one"
+              (is (= [false nil] ((juxt :is_partitioned :parent_index) (indexes "readings_device_at")))))
             (testing "a continuous aggregate goes by its own name, and its chunk names it as the parent"
               (is (= #{"readings_hourly"} (set (keys (by-table-in views (:sizes collected))))))
               (is (= 1 (get-in (by-table-in views (:sizes collected)) ["readings_hourly" :chunk_count])))

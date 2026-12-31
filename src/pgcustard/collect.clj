@@ -396,6 +396,17 @@
        from partition_tree m
        join leaf_table_sizes z on z.oid = m.oid
       group by m.root
+   ),
+   partitioned_table_writes as materialized (
+     select p.relid,
+            coalesce(sum(pg_stat_get_tuples_inserted(m.oid)), 0)::bigint    as partition_tup_ins,
+            coalesce(sum(pg_stat_get_tuples_updated(m.oid)), 0)::bigint     as partition_tup_upd,
+            coalesce(sum(pg_stat_get_tuples_hot_updated(m.oid)), 0)::bigint as partition_tup_hot_upd,
+            coalesce(sum(pg_stat_get_tuples_deleted(m.oid)), 0)::bigint     as partition_tup_del
+       from user_tables p
+       left join partition_tree m on m.root = p.relid and m.relkind <> 'p'
+      where p.relkind = 'p'
+      group by p.relid
    )" (when hypertables? (str ",\n   " tracked-chunks-cte)) "
    select " (if hypertables? "coalesce(ht.schema_name, t.schemaname)" "t.schemaname") " as schema_name,
           " (if hypertables? "coalesce(ht.table_name, t.relname)" "t.relname") "    as table_name,
@@ -426,16 +437,21 @@
               "case when ht.oid is null then table_totals.catalog_rows else ht.rows_estimate::bigint end"
               "table_totals.catalog_rows") "   as catalog_rows,
           table_totals.toast_catalog_rows,
-          coalesce(table_totals.locked, false) as locked"
-   (when hypertables? ",
+          coalesce(table_totals.locked, false) as locked,
+          " (if hypertables?
+              "coalesce(ht.chunk_tup_ins, pw.partition_tup_ins)         as chunk_tup_ins,
+          coalesce(ht.chunk_tup_upd, pw.partition_tup_upd)         as chunk_tup_upd,
+          coalesce(ht.chunk_tup_hot_upd, pw.partition_tup_hot_upd) as chunk_tup_hot_upd,
+          coalesce(ht.chunk_tup_del, pw.partition_tup_del)         as chunk_tup_del,
           ch.oid::bigint                       as chunk_oid,
-          ht.chunk_count,
-          ht.chunk_tup_ins,
-          ht.chunk_tup_upd,
-          ht.chunk_tup_hot_upd,
-          ht.chunk_tup_del") "
+          ht.chunk_count"
+              "pw.partition_tup_ins                 as chunk_tup_ins,
+          pw.partition_tup_upd                 as chunk_tup_upd,
+          pw.partition_tup_hot_upd             as chunk_tup_hot_upd,
+          pw.partition_tup_del                 as chunk_tup_del") "
      from user_tables t
      left join table_totals on table_totals.root = t.relid
+     left join partitioned_table_writes pw on pw.relid = t.relid
      left join (pg_inherits inh
                 join pg_class pc on pc.oid = inh.inhparent and pc.relkind = 'p'
                 join pg_namespace pn on pn.oid = pc.relnamespace)
@@ -541,33 +557,78 @@
                  or right(s.relname, length(h.relname)) = h.relname desc,
                h.indexrelid
    ),
-   hypertable_index_totals as materialized (
-     select ci.first_twin,
-            bool_or(l.locked)                                                   as locked,
-            sum(case when not l.locked then pg_relation_size(ci.indexrelid) end)::bigint as index_bytes,
-            sum(greatest(ci.reltuples, 0)::numeric)::bigint                     as catalog_rows,
-            sum(pg_stat_get_live_tuples(ci.indrelid))::bigint                   as rows_estimate,
-            sum(pg_stat_get_numscans(ci.indexrelid))::bigint                            as idx_scan,
-            sum(pg_stat_get_tuples_returned(ci.indexrelid))::bigint                     as idx_tup_read,
-            sum(pg_stat_get_tuples_fetched(ci.indexrelid))::bigint                      as idx_tup_fetch
-       from chunk_indexes ci
+   hypertable_index_members as materialized (
+     select h.indexrelid as rolled_up_index, ci.indexrelid, ci.indrelid, ci.reltuples
+       from hypertable_indexes h
+       left join chunk_indexes ci on ci.first_twin = h.first_twin
+   )")
+
+(def ^:private partitioned-index-ctes
+  "partitioned_indexes as materialized (
+     select i.indexrelid,
+            i.indrelid,
+            n.nspname as schema_name,
+            t.relname as table_name,
+            c.relname as index_name
+       from pg_class c
+       join pg_index i on i.indexrelid = c.oid
+       join pg_class t on t.oid = i.indrelid
+       join pg_namespace n on n.oid = t.relnamespace
+      where c.relkind = 'I'
+        and not c.relispartition
+   ),
+   partition_indexes as materialized (
+     select c.oid as indexrelid,
+            i.indrelid,
+            c.reltuples,
+            p.indexrelid as rolled_up_index,
+            p.index_name as parent_index
+       from pg_class c
+       join pg_index i on i.indexrelid = c.oid
+       join partitioned_indexes p on p.indexrelid = pg_partition_root(c.oid)
+      where c.relkind = 'i'
+        and c.relispartition
+   ),
+   partitioned_index_members as materialized (
+     select p.indexrelid as rolled_up_index, pi.indexrelid, pi.indrelid, pi.reltuples
+       from partitioned_indexes p
+       left join partition_indexes pi on pi.rolled_up_index = p.indexrelid
+   )")
+
+(defn- rolled-up-index-totals-cte [hypertables?]
+  (str
+   "rolled_up_index_totals as materialized (
+     select m.rolled_up_index,
+            coalesce(bool_or(l.locked), false)                                          as locked,
+            coalesce(sum(case when not l.locked then pg_relation_size(m.indexrelid) end), 0)::bigint as index_bytes,
+            sum(greatest(m.reltuples, 0)::numeric)::bigint                              as catalog_rows,
+            sum(pg_stat_get_live_tuples(m.indrelid))::bigint                            as rows_estimate,
+            coalesce(sum(pg_stat_get_numscans(m.indexrelid)), 0)::bigint                as idx_scan,
+            coalesce(sum(pg_stat_get_tuples_returned(m.indexrelid)), 0)::bigint         as idx_tup_read,
+            coalesce(sum(pg_stat_get_tuples_fetched(m.indexrelid)), 0)::bigint          as idx_tup_fetch
+       from (select * from partitioned_index_members"
+   (when hypertables? "
+             union all
+             select * from hypertable_index_members") ") m
        cross join access_exclusive_locks
        cross join lateral (
-         select ci.indexrelid = any (access_exclusive_locks.relations)
-                or ci.indrelid = any (access_exclusive_locks.relations) as locked
+         select m.indexrelid = any (access_exclusive_locks.relations)
+                or m.indrelid = any (access_exclusive_locks.relations) as locked
        ) l
-      group by ci.first_twin
-   )")
+      group by m.rolled_up_index
+   )"))
 
 (defn index-metrics-query [hypertables?]
   (str
-   "with " exclusive-locks-cte
-   (when hypertables? (str ",\n   " chunk-ctes ",\n   " hidden-tables-cte ",\n   " hypertable-index-ctes)) "
+   "with " exclusive-locks-cte ",
+   " partitioned-index-ctes
+   (when hypertables? (str ",\n   " chunk-ctes ",\n   " hidden-tables-cte ",\n   " hypertable-index-ctes)) ",
+   " (rolled-up-index-totals-cte hypertables?) "
     select " (if hypertables? "coalesce(ht.schema_name, s.schemaname)" "s.schemaname") " as schema_name,
            " (if hypertables? "coalesce(ht.table_name, s.relname)" "s.relname") "    as table_name,
            s.indexrelname                 as index_name,
            lock_state.locked,
-           case when not lock_state.locked then pg_relation_size(s.indexrelid)" (when hypertables? " + coalesce(hi.index_bytes, 0)") " end as index_bytes,
+           case when not lock_state.locked then pg_relation_size(s.indexrelid) + coalesce(totals.index_bytes, 0) end as index_bytes,
            s.idx_scan,
            s.idx_tup_read,
            s.idx_tup_fetch,
@@ -589,13 +650,10 @@
            column_widths.fixed_width,
            column_widths.typmod_width,
            column_widths.unsized_columns,
-           " (if hypertables?
-               "coalesce(hi.rows_estimate, pg_stat_get_live_tuples(s.relid))"
-               "pg_stat_get_live_tuples(s.relid)") " as rows_estimate,
-           " (when hypertables? "coalesce(hi.catalog_rows, ")
-           "case when ci.reltuples < 0 then null
-                else ci.reltuples::bigint
-           end" (when hypertables? ")") " as catalog_rows,
+           coalesce(totals.rows_estimate, pg_stat_get_live_tuples(s.relid)) as rows_estimate,
+           coalesce(totals.catalog_rows, case when ci.reltuples < 0 then null
+                                              else ci.reltuples::bigint
+                                         end) as catalog_rows,
            (ci.relam = (select oid from pg_am where amname = 'btree')) as is_btree,
            case when not lock_state.locked then array_to_string(array(
              select pg_get_indexdef(s.indexrelid, k, false)
@@ -610,25 +668,31 @@
              from generate_series(ix.indnkeyatts + 1, ix.indnatts) k
            ), E'\n') end as included_columns,
            case when not lock_state.locked then pg_get_expr(ix.indpred, ix.indrelid) end as index_predicate,
-           case when not lock_state.locked then pg_get_indexdef(s.indexrelid) end as index_def"
+           case when not lock_state.locked then replace(pg_get_indexdef(s.indexrelid), ' ON ONLY ', ' ON ') end as index_def,
+           (ci.relkind = 'I')             as is_partitioned,
+           partition_index.parent_index,
+           totals.idx_scan                as chunk_idx_scan,
+           totals.idx_tup_read            as chunk_idx_tup_read,
+           totals.idx_tup_fetch           as chunk_idx_tup_fetch"
    (when hypertables? ",
-           chunk_index.hypertable_index,
-           case when ht.oid is not null then coalesce(hi.idx_scan, 0) end      as chunk_idx_scan,
-           case when ht.oid is not null then coalesce(hi.idx_tup_read, 0) end  as chunk_idx_tup_read,
-           case when ht.oid is not null then coalesce(hi.idx_tup_fetch, 0) end as chunk_idx_tup_fetch") "
-    from pg_stat_user_indexes s
+           chunk_index.hypertable_index") "
+    from (select schemaname, relname, indexrelname, relid, indexrelid, idx_scan, idx_tup_read, idx_tup_fetch
+            from pg_stat_user_indexes
+          union all
+          select schema_name, table_name, index_name, indrelid, indexrelid, 0, 0, 0
+            from partitioned_indexes) s
     join pg_index ix on ix.indexrelid = s.indexrelid
     join pg_class ci on ci.oid = s.indexrelid
-    cross join access_exclusive_locks"
+    cross join access_exclusive_locks
+    left join rolled_up_index_totals totals on totals.rolled_up_index = s.indexrelid
+    left join partition_indexes partition_index on partition_index.indexrelid = s.indexrelid"
    (when hypertables? "
     left join hypertables ht on ht.oid = s.relid
-    left join hypertable_indexes twin on twin.indexrelid = s.indexrelid
-    left join hypertable_index_totals hi on hi.first_twin = twin.first_twin
     left join chunk_indexes chunk_index on chunk_index.indexrelid = s.indexrelid") "
     cross join lateral (
       select s.indexrelid = any (access_exclusive_locks.relations)
-             or s.relid = any (access_exclusive_locks.relations)" (when hypertables? "
-             or coalesce(hi.locked, false)") " as locked
+             or s.relid = any (access_exclusive_locks.relations)
+             or coalesce(totals.locked, false) as locked
     ) lock_state
     left join pg_stat_progress_create_index p on p.index_relid = s.indexrelid
     cross join lateral (
